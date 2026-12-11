@@ -1,0 +1,70 @@
+{{MARKER}} site {{DOMAIN}}
+# Bu dosya platform-infra tarafından üretilir; elle düzenlemeyin.
+# Kaynak: templates/nginx/site-node.conf.tmpl + inventory/<sunucu>/sites/{{DOMAIN}}.conf
+# Node sitesi: uygulama yalnız 127.0.0.1:{{APP_PORT}} üzerinde dinler (platform-{{SLUG}}-app.service);
+# dışarıya yalnız bu dosya açar. İletilen yollar: {{PROXY_PATHS}}
+# Varsayılan blok burada değildir: bilinmeyen adlar sunucunun mevcut varsayılan bloğunda reddedilir.
+# HTTP/2: platform.conf NGINX_HTTP2 açıklamasına bakın (socket kipinde "listen" satırında yazılmaz).
+
+upstream {{UPSTREAM}} {
+    server 127.0.0.1:{{APP_PORT}};
+    keepalive 16;
+}
+
+# HTTP: ACME HTTP-01 doğrulaması ve HTTPS'e yönlendirme.
+server {
+    listen {{HTTP_LISTEN}};
+    server_name {{ALL_HOSTS}};
+    server_tokens off;
+
+    include {{SNIPPETS}}/platform-acme.conf;
+
+{{#if TLS}}
+    location / {
+        return 301 https://{{CANONICAL_HOST}}{{HTTPS_PORT_SUFFIX}}$request_uri;
+    }
+{{/if TLS}}
+{{#unless TLS}}
+    # TLS=none: sertifika alınana kadar site yalnız HTTP'den sunulur (LAN denemesi).
+{{BODY}}
+{{/unless TLS}}
+}
+{{#if TLS}}
+{{#if HAS_REDIRECT_HOSTS}}
+
+# HTTPS: diğer adlar tek kanonik ada yönlendirilir.
+server {
+    listen {{HTTPS_LISTEN}};
+{{#if HTTP2_DIRECTIVE}}
+    http2 on;
+{{/if HTTP2_DIRECTIVE}}
+    server_name {{REDIRECT_HOSTS}};
+    server_tokens off;
+
+    ssl_certificate {{CERT_FULLCHAIN}};
+    ssl_certificate_key {{CERT_KEY}};
+    include {{SNIPPETS}}/platform-tls.conf;
+
+    add_header Strict-Transport-Security "{{HSTS}}" always;
+    return 301 https://{{CANONICAL_HOST}}{{HTTPS_PORT_SUFFIX}}$request_uri;
+}
+{{/if HAS_REDIRECT_HOSTS}}
+
+# HTTPS: site.
+server {
+    listen {{HTTPS_LISTEN}};
+{{#if HTTP2_DIRECTIVE}}
+    http2 on;
+{{/if HTTP2_DIRECTIVE}}
+    server_name {{CANONICAL_HOST}};
+    server_tokens off;
+
+    ssl_certificate {{CERT_FULLCHAIN}};
+    ssl_certificate_key {{CERT_KEY}};
+    include {{SNIPPETS}}/platform-tls.conf;
+
+    add_header Strict-Transport-Security "{{HSTS}}" always;
+
+{{BODY}}
+}
+{{/if TLS}}

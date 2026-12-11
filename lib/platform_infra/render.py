@@ -20,6 +20,8 @@ from .config import Platform, Site
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
 MANAGED_MARKER = "# platform-infra: managed"
+# '#' ile yorum yazılamayan dosyalar (polkit kuralları JavaScript'tir) için aynı işaret.
+JS_MANAGED_MARKER = "// platform-infra: managed"
 
 _BLOCK_RE = re.compile(r"\{\{#(if|unless) ([A-Z0-9_]+)\}\}\n?(.*?)\{\{/\1 \2\}\}\n?", re.S)
 _VAR_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
@@ -59,9 +61,28 @@ def render_template(name: str, values: dict[str, object]) -> str:
     return render_text((TEMPLATES / name).read_text(encoding="utf-8"), values)
 
 
+def env_file(site: Site, platform: Platform) -> Path:
+    """Node uygulamasının gizli ortam dosyası (root, 0600; depoda değil)."""
+    return platform.config_dir / "env" / f"{site.domain}.env"
+
+
+def polkit_rule_path(site: Site, platform: Platform) -> Path:
+    return platform.polkit_rules_dir / f"60-platform-{site.slug}.rules"
+
+
+def app_unit_name(site: Site) -> str:
+    return f"platform-{site.slug}-app.service"
+
+
+def _ingest_globs(site: Site, site_root: Path) -> str:
+    if site.node is None:
+        return f"PathExistsGlob={site_root}/incoming/*.tar.gz.sha256"
+    return "\n".join(f"PathExistsGlob={site_root}/{comp}/incoming/*.tar.gz.sha256" for comp in site.components)
+
+
 def site_values(site: Site, platform: Platform) -> dict[str, object]:
     site_root = platform.sites_root / site.domain
-    return {
+    values = {
         "MARKER": MANAGED_MARKER,
         "DOMAIN": site.domain,
         "SLUG": site.slug,
@@ -86,7 +107,59 @@ def site_values(site: Site, platform: Platform) -> dict[str, object]:
         "WEB_GROUP": platform.web_group,
         "CLI_PATH": platform.cli_path,
         "CONFIG_DIR": platform.config_dir,
+        "NODE": site.is_node,
+        "INGEST_GLOBS": _ingest_globs(site, site_root),
     }
+    if site.node is not None:
+        values.update(node_values(site, platform, site_root))
+    return values
+
+
+def node_values(site: Site, platform: Platform, site_root: Path) -> dict[str, object]:
+    node = site.node
+    assert node is not None
+    forced = ["NODE_ENV=production"]
+    forced += [f"{name}=127.0.0.1" for name in node.host_env]
+    forced += [f"{name}={node.port}" for name in node.port_env]
+    acl = "".join(f"        allow {cidr};\n" for cidr in node.allow_cidrs)
+    if acl:
+        acl += "        deny all;\n"
+    values: dict[str, object] = {
+        "APP_PORT": node.port,
+        "APP_ENTRY": node.entry,
+        "APP_ROOT": site_root / "app",
+        "APP_UNIT": app_unit_name(site),
+        "STATIC_ROOT": site_root / "static" / "current",
+        "STATIC": node.static,
+        "NODE_BIN": node.node_bin,
+        "HEAP_MB": node.heap_mb,
+        "MEMORY_MAX_MB": node.memory_max_mb,
+        "MEMORY_HIGH_MB": node.memory_high_mb,
+        "CPU_QUOTA_PERCENT": node.cpu_quota_percent,
+        "TASKS_MAX": node.tasks_max,
+        "EGRESS_LOCALHOST": node.egress == "localhost",
+        "FORCED_ENV": " ".join(forced),
+        "ENV_FILE": env_file(site, platform),
+        "UPSTREAM": "platform_" + site.slug.replace("-", "_") + "_app",
+        "PROXY_PATHS": " ".join(node.proxy_paths),
+        "CLIENT_MAX_BODY_MB": node.client_max_body_mb,
+        "HAS_CSP": bool(site.csp),
+        "ACL": acl,
+        "TRY_FILES": "$uri $uri/ /index.html" if node.spa_fallback else "$uri $uri/ $uri.html =404",
+        "JS_MARKER": JS_MANAGED_MARKER,
+    }
+    return values
+
+
+def _node_body(values: dict[str, object]) -> str:
+    """Node sitesinin sunucu bloğu gövdesi (HTTPS bloğunda; TLS=none ise HTTP bloğunda)."""
+    site_paths = str(values["PROXY_PATHS"]).split()
+    locations = []
+    for prefix in site_paths:
+        match = "/" if prefix == "/" else f"^~ {prefix}"
+        locations.append(render_template("nginx/node-location.conf.tmpl", {**values, "MATCH": match}))
+    body = render_template("nginx/node-body.conf.tmpl", {**values, "LOCATIONS": "".join(locations)})
+    return body.rstrip("\n")
 
 
 @dataclass(frozen=True)
@@ -105,7 +178,11 @@ def nginx_enabled_link(site: Site, platform: Platform) -> Path:
 
 
 def render_nginx_site(site: Site, platform: Platform) -> RenderedFile:
-    return RenderedFile(nginx_site_path(site, platform), render_template("nginx/site-static.conf.tmpl", site_values(site, platform)))
+    values = site_values(site, platform)
+    if site.is_node:
+        values["BODY"] = _node_body(values)
+        return RenderedFile(nginx_site_path(site, platform), render_template("nginx/site-node.conf.tmpl", values))
+    return RenderedFile(nginx_site_path(site, platform), render_template("nginx/site-static.conf.tmpl", values))
 
 
 def platform_values(platform: Platform) -> dict[str, object]:
@@ -144,8 +221,19 @@ UNIT_TEMPLATES = (
 )
 
 
+NODE_UNIT_TEMPLATES = (("platform-app.service.tmpl", "platform-{slug}-app.service"),)
+
+
 def unit_names(site: Site) -> dict[str, str]:
-    return {tmpl: name.format(slug=site.slug) for tmpl, name in UNIT_TEMPLATES}
+    templates = UNIT_TEMPLATES + (NODE_UNIT_TEMPLATES if site.is_node else ())
+    return {tmpl: name.format(slug=site.slug) for tmpl, name in templates}
+
+
+def render_polkit(site: Site, platform: Platform) -> RenderedFile | None:
+    """Node sitesinde: site kullanıcısının yalnız kendi uygulama birimini yönetmesine izin veren kural."""
+    if not site.is_node:
+        return None
+    return RenderedFile(polkit_rule_path(site, platform), render_template("polkit/platform-app.rules.tmpl", site_values(site, platform)))
 
 
 def render_units(site: Site, platform: Platform) -> list[RenderedFile]:

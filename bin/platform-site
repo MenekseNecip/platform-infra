@@ -11,11 +11,18 @@ Komutlar (ayrıntı: docs/YAYIN-YONTEMLERI.md):
   add <alan> [--apply]         siteyi sunucuda aç (varsayılan: yalnız plan)
   remove <alan> [--apply]      siteyi yayından kaldır (veri kalır)
   auto <alan> off|pull|incoming [--apply]   otomatik yayın modunu seç
-  release install <alan> ARŞİV (--sha256 HEX | --sha256-file DOSYA) [--label AD]
-  release ingest <alan>        gelen kutusundaki son arşivi yayınla
-  release list <alan>          sürümleri listele (* yayında)
-  release rollback <alan> [--to SÜRÜM]
-  fetch <alan> [--tag ETİKET]  GitHub Release'ten çek ve yayınla
+  release install <alan> ARŞİV (--sha256 HEX | --sha256-file DOSYA) [--label AD] [--component C]
+  release ingest <alan> [--component C]   gelen kutusundaki son arşivi yayınla
+  release list <alan> [--component C]     sürümleri listele (* yayında, ! başarısız)
+  release rollback <alan> [--to SÜRÜM] [--component C]
+  fetch <alan> [--tag ETİKET] [--component C]   GitHub Release'ten çek ve yayınla
+  status <alan>                yayındaki sürümler, servis durumu ve sağlık (sağlıksızsa çıkış kodu 2)
+  logs <alan> [-n SATIR] [-f]  Node uygulamasının günlüğü (journald); statik sitede günlük yolları
+
+Site türleri (TYPE): static (varsayılan) ve node. Node sitesinin bileşenleri (--component):
+  app     Node uygulaması (yeniden başlatma + sağlık denetimi + başarısızsa otomatik geri dönüş)
+  static  STATIC=yes ise Nginx'in sunduğu dosyalar
+Bileşen verilmezse ingest/fetch/list hepsini işler (önce app); install/rollback bileşen ister.
 """
 
 from __future__ import annotations
@@ -28,7 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
-from platform_infra import config, provision, release, render  # noqa: E402
+from platform_infra import config, provision, release, render, service  # noqa: E402
 from platform_infra.fetch import fetch_release  # noqa: E402
 
 
@@ -68,26 +75,35 @@ def _print_plan(plan: provision.Plan) -> None:
 def cmd_check(args) -> int:
     inv = Path(args.inventory)
     platform = config.load_platform(inv / "platform.conf")
-    sites = sorted((inv / "sites").glob("*.conf"))
-    hosts: dict[str, str] = {}
-    for sfile in sites:
-        site = config.load_site(sfile)
-        config.check_site_against_platform(site, platform)
-        for h in site.all_hosts:
-            if h in hosts:
-                raise config.ConfigError(f"{h} hem {hosts[h]} hem {site.domain} sitesinde")
-            hosts[h] = site.domain
+    files = sorted((inv / "sites").glob("*.conf"))
+    sites = [config.load_site(sfile) for sfile in files]
+    config.check_inventory(sites, platform)
+    for site in sites:
         render.render_nginx_site(site, platform)
         render.render_units(site, platform)
-        print(f"ok  {site.domain}  ({site.source}, AUTO={site.auto}, TLS={site.tls}, KEEP_RELEASES={site.keep_releases})")
+        render.render_polkit(site, platform)
+        extra = ""
+        if site.node is not None:
+            n = site.node
+            extra = (f", TYPE=node, 127.0.0.1:{n.port}, {n.memory_max_mb} MB, CPU %{n.cpu_quota_percent}, "
+                     f"bileşenler={'+'.join(site.components)}")
+        print(f"ok  {site.domain}  ({site.source}, AUTO={site.auto}, TLS={site.tls}, KEEP_RELEASES={site.keep_releases}{extra})")
     render.render_snippets(platform)
-    print(f"ok  {platform.name}: LISTEN_ADDR={platform.listen_addr}, {len(sites)} site")
+    nodes = [s.node for s in sites if s.node is not None]
+    budget = ""
+    if nodes:
+        budget = (f"; Node: {sum(n.memory_max_mb for n in nodes)}/{platform.node_memory_budget_mb} MB, "
+                  f"CPU %{sum(n.cpu_quota_percent for n in nodes)}/%{platform.node_cpu_budget_percent}")
+    print(f"ok  {platform.name}: LISTEN_ADDR={platform.listen_addr}, {len(sites)} site{budget}")
     return 0
 
 
 def cmd_render(args) -> int:
     platform, site, _, _ = _load(args)
     files = [render.render_nginx_site(site, platform), *render.render_snippets(platform), *render.render_units(site, platform)]
+    rule = render.render_polkit(site, platform)
+    if rule is not None:
+        files.append(rule)
     for f in files:
         print(f"##### {f.path}")
         print(f.content)
@@ -117,34 +133,114 @@ def _emit(result: dict) -> int:
     return 0
 
 
+def _components(site, requested: str | None) -> list[str]:
+    """Bileşen verilmediyse sitenin bütün bileşenleri (statik sitede tek kök: "")."""
+    if requested is not None:
+        return [requested]
+    return list(site.components)
+
+
 def cmd_release(args) -> int:
     release.refuse_root(args.allow_root)
     platform, site, _, _ = _load(args)
+    comp = args.component or ""
     if args.action == "install":
         if bool(args.sha256) == bool(args.sha256_file):
             raise release.ReleaseError("--sha256 ya da --sha256-file (yalnız biri) gerekli")
         expected = args.sha256 or release.parse_sha256(
             Path(args.sha256_file).read_text(encoding="utf-8"), Path(args.archive).name
         )
-        return _emit(release.install_archive(site, platform, Path(args.archive), expected, label=args.label, source="manual"))
+        return _emit(release.install_archive(site, platform, Path(args.archive), expected, label=args.label, source="manual", component=comp))
     if args.action == "ingest":
-        return _emit(release.ingest_incoming(site, platform))
+        if not site.is_node:
+            return _emit(release.ingest_incoming(site, platform, comp))
+        # Önce uygulama; başarısızsa (otomatik geri dönüşle) statik bileşene geçilmez.
+        return _emit({c: release.ingest_incoming(site, platform, c) for c in _components(site, args.component)})
     if args.action == "rollback":
-        return _emit(release.rollback(site, platform, args.to))
+        return _emit(release.rollback(site, platform, args.to, component=comp))
     if args.action == "list":
-        paths = release.site_paths(site, platform)
-        live = release.current_release(paths)
-        for meta in release.list_releases(paths):
-            mark = "*" if meta["id"] == live else " "
-            print(f"{mark} {meta['id']}  {meta.get('installed_at', '')}  {meta.get('source', '')}")
+        for c in _components(site, args.component):
+            paths = release.site_paths(site, platform, c)
+            live = release.current_release(paths)
+            if c:
+                print(f"[{c}]")
+            for meta in release.list_releases(paths):
+                mark = "*" if meta["id"] == live else ("!" if meta.get("failed") else " ")
+                print(f"{mark} {meta['id']}  {meta.get('installed_at', '')}  {meta.get('source', '')}")
         return 0
     raise AssertionError(args.action)
+
+
+def _last_event(paths) -> str:
+    try:
+        lines = paths.history.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return "-"
+    if not lines:
+        return "-"
+    try:
+        ev = json.loads(lines[-1])
+    except ValueError:
+        return "?"
+    return f"{ev.get('event')} {ev.get('at', '')}"
+
+
+def cmd_status(args) -> int:
+    platform, site, _, _ = _load(args)
+    healthy = True
+    print(f"{site.domain}  TYPE={site.site_type}  SOURCE={site.source}  AUTO={site.auto}")
+    for c in site.components:
+        paths = release.site_paths(site, platform, c)
+        name = c or "site"
+        try:
+            live = release.current_release(paths)
+            count = len(release.list_releases(paths))
+        except (release.ReleaseError, OSError) as exc:
+            print(f"  {name}: okunamadı ({exc})")
+            healthy = False
+            continue
+        if live is None:
+            healthy = False
+        print(f"  {name}: yayında={live or 'YOK'}  sürüm sayısı={count}  son olay={_last_event(paths)}")
+    if site.node is not None:
+        unit = service.app_unit(site)
+        try:
+            state = service.state(site, platform)
+        except service.ServiceError as exc:
+            state = f"bilinmiyor ({exc})"
+        health = service.probe(site)
+        healthy = healthy and state == "active" and health.ok
+        print(f"  servis: {unit} = {state}")
+        print(f"  sağlık: http://127.0.0.1:{site.node.port}{site.node.health_path} -> {'OK' if health.ok else 'HATA'} ({health.detail})")
+        keys = provision.env_keys(site, platform)
+        envf = render.env_file(site, platform)
+        if keys is None:
+            print(f"  ortam: {envf} okunamadı (root gerekir) — değerler hiçbir zaman gösterilmez")
+        else:
+            missing = [k for k in site.node.env_required if k not in keys]
+            print(f"  ortam: {len(keys)} anahtar; eksik zorunlu: {', '.join(missing) if missing else 'yok'}")
+            healthy = healthy and not missing
+        print(f"  günlük: journalctl -u {unit}")
+    return 0 if healthy else 2
+
+
+def cmd_logs(args) -> int:
+    platform, site, _, _ = _load(args)
+    if site.node is None:
+        print(f"{platform.nginx_log_dir}/{site.domain}.access.log")
+        print(f"{platform.nginx_log_dir}/{site.domain}.error.log")
+        return 0
+    argv = ["journalctl", "-u", service.app_unit(site), "-n", str(args.lines), "--no-pager", "-o", "short-iso"]
+    if args.follow:
+        argv.append("-f")
+    os.execvp(argv[0], argv)
+    return 0  # erişilmez
 
 
 def cmd_fetch(args) -> int:
     release.refuse_root(args.allow_root)
     platform, site, _, _ = _load(args)
-    return _emit(fetch_release(site, platform, tag=args.tag))
+    return _emit(fetch_release(site, platform, tag=args.tag, component=args.component))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -183,18 +279,33 @@ def build_parser() -> argparse.ArgumentParser:
     ri.add_argument("--sha256")
     ri.add_argument("--sha256-file")
     ri.add_argument("--label")
+    ri.add_argument("--component", choices=config.COMPONENTS)
     for name in ("ingest", "list"):
-        rs.add_parser(name).add_argument("domain")
+        rx = rs.add_parser(name)
+        rx.add_argument("domain")
+        rx.add_argument("--component", choices=config.COMPONENTS)
     rr = rs.add_parser("rollback")
     rr.add_argument("domain")
     rr.add_argument("--to")
+    rr.add_argument("--component", choices=config.COMPONENTS)
     r.set_defaults(func=cmd_release)
 
     f = sub.add_parser("fetch", help="GitHub Release'ten çek (site kullanıcısıyla)")
     f.add_argument("domain")
     f.add_argument("--tag")
+    f.add_argument("--component", choices=config.COMPONENTS)
     f.add_argument("--allow-root", action="store_true")
     f.set_defaults(func=cmd_fetch)
+
+    st = sub.add_parser("status", help="sürüm, servis ve sağlık durumu")
+    st.add_argument("domain")
+    st.set_defaults(func=cmd_status)
+
+    lg = sub.add_parser("logs", help="Node uygulamasının günlüğü")
+    lg.add_argument("domain")
+    lg.add_argument("-n", "--lines", type=int, default=100)
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.set_defaults(func=cmd_logs)
     return p
 
 
@@ -202,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (config.ConfigError, release.ReleaseError, provision.ProvisionError, render.RenderError) as exc:
+    except (config.ConfigError, release.ReleaseError, provision.ProvisionError, render.RenderError, service.ServiceError) as exc:
         print(f"hata: {exc}", file=sys.stderr)
         return 1
 

@@ -1,0 +1,226 @@
+##### /etc/nginx/sites-available/platform-etking.com.tr.conf
+# platform-infra: managed site etking.com.tr
+# Bu dosya platform-infra tarafından üretilir; elle düzenlemeyin.
+# Kaynak: templates/nginx/site-static.conf.tmpl + inventory/<sunucu>/sites/etking.com.tr.conf
+# Statik site: /srv/sites/etking.com.tr/current -> releases/<sürüm> (platform-site release ...).
+# Varsayılan blok burada değildir: bilinmeyen adlar sunucunun mevcut varsayılan bloğunda reddedilir.
+# HTTP/2: platform.conf NGINX_HTTP2 açıklamasına bakın (socket kipinde "listen" satırında yazılmaz).
+
+# HTTP: ACME HTTP-01 doğrulaması ve HTTPS'e yönlendirme.
+server {
+    listen 192.168.100.2:80;
+    server_name etking.com.tr www.etking.com.tr;
+    server_tokens off;
+
+    include /etc/nginx/snippets/platform-acme.conf;
+
+    location / {
+        return 301 https://etking.com.tr$request_uri;
+    }
+}
+
+# HTTPS: diğer adlar tek kanonik ada yönlendirilir.
+server {
+    listen 192.168.100.2:443 ssl;
+    server_name www.etking.com.tr;
+    server_tokens off;
+
+    ssl_certificate /etc/letsencrypt/live/etking.com.tr/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/etking.com.tr/privkey.pem;
+    include /etc/nginx/snippets/platform-tls.conf;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    return 301 https://etking.com.tr$request_uri;
+}
+
+# HTTPS: site.
+server {
+    listen 192.168.100.2:443 ssl;
+    server_name etking.com.tr;
+    server_tokens off;
+
+    ssl_certificate /etc/letsencrypt/live/etking.com.tr/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/etking.com.tr/privkey.pem;
+    include /etc/nginx/snippets/platform-tls.conf;
+
+    root /srv/sites/etking.com.tr/current;
+    access_log /var/log/nginx/etking.com.tr.access.log;
+    error_log /var/log/nginx/etking.com.tr.error.log;
+
+    # Güvenlik başlıkları sunucu düzeyinde. Aşağıdaki location'lar add_header KULLANMAZ
+    # (kullanırsa bu başlıklar miras alınmaz); önbellek için "expires" kullanılır.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+
+    include /etc/nginx/snippets/platform-static.conf;
+}
+
+##### /etc/nginx/snippets/platform-acme.conf
+# platform-infra: managed snippet platform-acme
+# ACME HTTP-01 doğrulaması (certbot --webroot -w /var/www/acme). Tüm platform siteleri paylaşır.
+location ^~ /.well-known/acme-challenge/ {
+    root /var/www/acme;
+    default_type text/plain;
+    try_files $uri =404;
+}
+
+##### /etc/nginx/snippets/platform-tls.conf
+# platform-infra: managed snippet platform-tls
+# Platform sitelerinin ortak TLS ayarları.
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_session_cache shared:platform_ssl:10m;
+ssl_session_timeout 1d;
+ssl_session_tickets off;
+
+##### /etc/nginx/snippets/platform-static.conf
+# platform-infra: managed snippet platform-static
+# Statik sitelerin ortak sunum kuralları. add_header YOK (sunucu düzeyindeki güvenlik
+# başlıkları miras kalsın diye); önbellek süreleri "expires" ile verilir.
+index index.html;
+charset utf-8;
+client_max_body_size 1k;
+
+# Statik site: yalnız GET ve HEAD.
+if ($request_method !~ ^(GET|HEAD)$) {
+    return 405;
+}
+
+# Gizli dosyalar (.git, .env vb.) sunulmaz.
+location ~ /\.(?!well-known/) {
+    return 404;
+}
+
+# Adında içerik özeti olan derleme çıktıları (ör. /assets/app.3f9c2a1b.js) uzun süre önbellekte kalır.
+location ~* "\.[0-9a-f]{8,}\.(?:css|js|mjs|woff2?|png|jpe?g|gif|webp|avif|svg)$" {
+    expires 1y;
+    access_log off;
+    try_files $uri =404;
+}
+
+location ~* \.(?:css|js|mjs|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|txt|xml|pdf)$ {
+    expires 7d;
+    access_log off;
+    try_files $uri =404;
+}
+
+# HTML her istekte yeniden doğrulanır (yeni sürüm hemen görünür).
+location / {
+    expires -1;
+    try_files $uri $uri/ $uri.html =404;
+}
+
+error_page 404 /404.html;
+location = /404.html {
+    internal;
+    expires -1;
+}
+
+##### /etc/systemd/system/platform-etking-com-tr-pull.service
+# platform-infra: managed unit pull etking.com.tr
+# etking.com.tr: GitHub Release'ten son sürümü çeker (yalnız değiştiyse yayınlar).
+# Etkinleştirme: platform-site auto etking.com.tr pull --apply  (timer ile birlikte)
+[Unit]
+Description=platform-infra: etking.com.tr GitHub Release çekme
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/platform/sites/etking.com.tr.conf
+
+[Service]
+Type=oneshot
+User=site-etking
+Group=site-etking
+ExecStart=/usr/local/sbin/platform-site fetch etking.com.tr
+ReadWritePaths=/srv/sites/etking.com.tr
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0027
+
+##### /etc/systemd/system/platform-etking-com-tr-pull.timer
+# platform-infra: managed unit pull-timer etking.com.tr
+[Unit]
+Description=platform-infra: etking.com.tr GitHub Release yoklaması
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=30s
+Unit=platform-etking-com-tr-pull.service
+
+[Install]
+WantedBy=timers.target
+
+##### /etc/systemd/system/platform-etking-com-tr-ingest.service
+# platform-infra: managed unit ingest etking.com.tr
+# etking.com.tr: gelen kutusundaki (incoming/) en yeni arşiv + .sha256 çiftini yayınlar.
+# Etkinleştirme: platform-site auto etking.com.tr incoming --apply  (.path birimi tetikler)
+[Unit]
+Description=platform-infra: etking.com.tr gelen kutusu yayını
+ConditionPathExists=/etc/platform/sites/etking.com.tr.conf
+
+[Service]
+Type=oneshot
+User=site-etking
+Group=site-etking
+ExecStart=/usr/local/sbin/platform-site release ingest etking.com.tr
+ReadWritePaths=/srv/sites/etking.com.tr
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0027
+
+##### /etc/systemd/system/platform-etking-com-tr-ingest.path
+# platform-infra: managed unit ingest-path etking.com.tr
+# .sha256 dosyası "yükleme tamam" işaretidir: yazan taraf onu en son koyar.
+[Unit]
+Description=platform-infra: etking.com.tr gelen kutusunu izle
+
+[Path]
+PathExistsGlob=/srv/sites/etking.com.tr/incoming/*.tar.gz.sha256
+Unit=platform-etking-com-tr-ingest.service
+
+[Install]
+WantedBy=paths.target
+

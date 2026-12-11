@@ -1,0 +1,82 @@
+{{MARKER}} unit app {{DOMAIN}}
+# {{DOMAIN}}: Node uygulaması. Yalnız 127.0.0.1:{{APP_PORT}} üzerinde dinler; dışarıya Nginx açar.
+# Sürüm: {{APP_ROOT}}/current -> releases/<sürüm> (platform-site release ... --component app).
+# Sürüm geçişinde site kullanıcısı bu birimi yeniden başlatır (yalnız bu birim; polkit kuralı
+# 60-platform-{{SLUG}}.rules) ve sağlık denetimi yapar; başarısızsa önceki sürüme döner.
+# Gizli bilgiler: {{ENV_FILE}} (root, 0600; depoda değil). Değerleri hiçbir çıktıya yazılmaz.
+[Unit]
+Description=platform-infra: {{DOMAIN}} Node uygulaması
+After=network.target
+# İlk sürüm yayınlanana kadar başlatılmaz (hata değil, atlanır).
+ConditionPathExists={{APP_ROOT}}/current/{{APP_ENTRY}}
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User={{SITE_USER}}
+Group={{SITE_USER}}
+WorkingDirectory={{APP_ROOT}}/current
+EnvironmentFile={{ENV_FILE}}
+# Dinleme adresi, port ve NODE_ENV ortam dosyasından SONRA zorla verilir (dosya bunları ezemez).
+ExecStart=/usr/bin/env {{FORCED_ENV}} {{NODE_BIN}} --max-old-space-size={{HEAP_MB}} {{APP_ROOT}}/current/{{APP_ENTRY}}
+Restart=on-failure
+RestartSec=2s
+# 78 (EX_CONFIG): yapılandırma hatası; yeniden denemek işe yaramaz.
+RestartPreventExitStatus=78
+TimeoutStartSec=30s
+TimeoutStopSec=20s
+KillMode=mixed
+
+# Günlük: journald (journalctl -u platform-{{SLUG}}-app).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=platform-{{SLUG}}-app
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=2000
+
+# Kaynak sınırları (site tanımı: MEMORY_MAX_MB, CPU_QUOTA_PERCENT, TASKS_MAX).
+MemoryHigh={{MEMORY_HIGH_MB}}M
+MemoryMax={{MEMORY_MAX_MB}}M
+MemorySwapMax=0
+CPUQuota={{CPU_QUOTA_PERCENT}}%
+TasksMax={{TASKS_MAX}}
+LimitNOFILE=8192
+
+# Ağ: yalnız kendi portunda dinleyebilir.
+SocketBindAllow=tcp:{{APP_PORT}}
+SocketBindDeny=any
+{{#if EGRESS_LOCALHOST}}
+# APP_EGRESS=localhost: dış ağla hiçbir paket alışverişi yok (uygulama 0.0.0.0'da dinlese bile).
+IPAddressAllow=localhost
+IPAddressDeny=any
+{{/if EGRESS_LOCALHOST}}
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Sertleştirme. MemoryDenyWriteExecute KULLANILMAZ: V8'in JIT derleyicisi yazılabilir+çalıştırılabilir bellek ister.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+    location {{MATCH}} {
+{{ACL}}        proxy_pass http://{{UPSTREAM}};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # İstemci adresi yalnız Nginx'ten gelir; istemcinin yolladığı X-Forwarded-For atılır.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_redirect off;
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Permissions-Policy;
+{{#if HAS_CSP}}
+        proxy_hide_header Content-Security-Policy;
+{{/if HAS_CSP}}
+    }

@@ -69,6 +69,17 @@ Her adımdan sonra iki kontrol yapılır:
 | Site Nginx'i etkiliyor | `sudo platform-site … remove etking.com.tr --apply`. Bağlantıyı kaldırır, `nginx -t` + reload; veri kalır |
 | Dış trafik sorunu | FortiGate 80/443 → eski hedef, ya da A kaydı → 85.95.237.78 (ixirhost; eski site yerinde duruyor) |
 
+## Node siteleri
+
+Kurulum sırası (her biri ayrı onaylı canlı görev):
+1. Node (PLAT-16).
+2. `add --apply`.
+3. Gizli değerlerin `/etc/platform/env/<alan>.env` dosyasına elle yazılması.
+4. İlk `release install … --component app` (ve `static`).
+5. `platform-site status <alan>`.
+
+Ayrıntılar: [NODE-SITELER.md](NODE-SITELER.md).
+
 ## Günlük kontrol
 
 ```sh

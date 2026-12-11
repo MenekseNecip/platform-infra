@@ -28,9 +28,16 @@ _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 # dizgeden kaçışa, '$' değişken açılımına, satır sonu yapılandırma bozulmasına yol açar.
 _UNSAFE_NGINX_VALUE = re.compile(r"[\"\\\n\r$\x00-\x1f]")
 
+SITE_TYPES = ("static", "node")
 SOURCES = ("manual", "github-release")
 TLS_MODES = ("letsencrypt", "none")
 AUTO_MODES = ("off", "pull", "incoming")
+EGRESS_MODES = ("localhost", "any")
+# Node sitesinin bileşenleri: "app" (Node süreci) ve isteğe bağlı "static" (Nginx'in sunduğu dosyalar).
+COMPONENTS = ("app", "static")
+_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+_PREFIX_RE = re.compile(r"^/(?:[A-Za-z0-9._~-]+/)*$")
+_ENTRY_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._-]*/){0,8}[A-Za-z0-9_][A-Za-z0-9._-]*\.(?:mjs|cjs|js)$")
 
 
 def parse_kv_file(path: Path) -> dict[str, str]:
@@ -137,6 +144,13 @@ class Platform:
     #   directive nginx >= 1.25.1: her sunucu bloğunda "http2 on;".
     http2_mode: str
     cli_path: Path  # sunucudaki platform-site komutu
+    # Node siteleri (TYPE=node). Varsayılanlar statik siteleri etkilemez.
+    polkit_rules_dir: Path = Path("/etc/polkit-1/rules.d")
+    systemctl: Path = Path("/usr/bin/systemctl")
+    node_port_range: tuple[int, int] = (3000, 3999)
+    # Bütün Node sitelerinin toplam sınırı (MEMORY_MAX_MB ve CPU_QUOTA_PERCENT toplamları bunu aşamaz).
+    node_memory_budget_mb: int = 4096
+    node_cpu_budget_percent: int = 200
 
     def listen(self, port: int) -> str:
         if self.listen_addr == "*":
@@ -152,7 +166,8 @@ def load_platform(path: Path) -> Platform:
         "NAME", "LISTEN_ADDR", "HTTP_PORT", "HTTPS_PORT", "SITES_ROOT", "ACME_ROOT", "CERT_DIR",
         "NGINX_SITES_AVAILABLE", "NGINX_SITES_ENABLED", "NGINX_SNIPPETS", "NGINX_LOG_DIR",
         "SYSTEMD_UNIT_DIR", "CONFIG_DIR", "WEB_GROUP", "PROTECTED_HOSTS", "FORBIDDEN_PORTS",
-        "MANAGE_DEFAULT_SERVER", "NGINX_HTTP2", "CLI_PATH",
+        "MANAGE_DEFAULT_SERVER", "NGINX_HTTP2", "CLI_PATH", "POLKIT_RULES_DIR", "SYSTEMCTL",
+        "NODE_PORT_RANGE", "NODE_MEMORY_BUDGET_MB", "NODE_CPU_BUDGET_PERCENT",
     }
     unknown = sorted(set(v) - known)
     if unknown:
@@ -186,6 +201,17 @@ def load_platform(path: Path) -> Platform:
     if not _USER_RE.match(web_group):
         raise ConfigError(f"WEB_GROUP geçersiz: '{web_group}'")
 
+    port_range = v.get("NODE_PORT_RANGE", "3000-3999")
+    lo_hi = port_range.split("-")
+    if len(lo_hi) != 2:
+        raise ConfigError("NODE_PORT_RANGE 'alt-üst' biçiminde olmalı (ör. 3000-3999)")
+    lo, hi = (_int(x, "NODE_PORT_RANGE", 1024, 65535) for x in lo_hi)
+    if lo > hi:
+        raise ConfigError("NODE_PORT_RANGE: alt sınır üst sınırdan büyük")
+    for port in (http_port, https_port):
+        if lo <= port <= hi:
+            raise ConfigError(f"NODE_PORT_RANGE, Nginx portunu ({port}) içeremez")
+
     return Platform(
         name=v.get("NAME", Path(path).parent.name),
         listen_addr=listen_addr,
@@ -206,6 +232,11 @@ def load_platform(path: Path) -> Platform:
         manage_default_server=_bool(v.get("MANAGE_DEFAULT_SERVER", "no"), "MANAGE_DEFAULT_SERVER"),
         http2_mode=http2_mode,
         cli_path=_abs_path(v.get("CLI_PATH", "/usr/local/sbin/platform-site"), "CLI_PATH"),
+        polkit_rules_dir=_abs_path(v.get("POLKIT_RULES_DIR", "/etc/polkit-1/rules.d"), "POLKIT_RULES_DIR"),
+        systemctl=_abs_path(v.get("SYSTEMCTL", "/usr/bin/systemctl"), "SYSTEMCTL"),
+        node_port_range=(lo, hi),
+        node_memory_budget_mb=_int(v.get("NODE_MEMORY_BUDGET_MB", "4096"), "NODE_MEMORY_BUDGET_MB", 64, 1048576),
+        node_cpu_budget_percent=_int(v.get("NODE_CPU_BUDGET_PERCENT", "200"), "NODE_CPU_BUDGET_PERCENT", 10, 25600),
     )
 
 
@@ -214,6 +245,132 @@ DEFAULT_CSP = (
     "script-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
     "base-uri 'self'; form-action 'self'"
 )
+
+
+@dataclass(frozen=True)
+class NodeApp:
+    """TYPE=node sitesinin uygulama ayarları (site tanımından)."""
+
+    port: int
+    entry: str  # sürüm kökünde başlangıç dosyası (ör. server/index.mjs)
+    node_bin: Path
+    memory_max_mb: int
+    cpu_quota_percent: int
+    tasks_max: int
+    health_path: str
+    health_timeout: int
+    proxy_paths: tuple[str, ...]  # Nginx'in Node'a ilettiği yol önekleri ("/" = her şey)
+    static: bool  # yanında Nginx'in sunduğu statik bileşen var mı
+    spa_fallback: bool
+    allow_cidrs: tuple[str, ...]
+    client_max_body_mb: int
+    egress: str  # localhost | any
+    host_env: tuple[str, ...]  # 127.0.0.1 değeri zorla verilen ortam değişkenleri
+    port_env: tuple[str, ...]  # port değeri zorla verilen ortam değişkenleri
+    env_required: tuple[str, ...]  # ortam dosyasında bulunması gereken anahtarlar (yalnız adlar)
+    github_static_asset: str
+
+    @property
+    def heap_mb(self) -> int:
+        """V8 yığın sınırı: bellek sınırının %75'i (cgroup OOM'dan önce Node kendi hatasını versin)."""
+        return max(32, self.memory_max_mb * 3 // 4)
+
+    @property
+    def memory_high_mb(self) -> int:
+        return max(32, self.memory_max_mb * 9 // 10)
+
+
+_NODE_KEYS = {
+    "APP_PORT", "APP_ENTRY", "NODE_BIN", "MEMORY_MAX_MB", "CPU_QUOTA_PERCENT", "TASKS_MAX",
+    "HEALTH_PATH", "HEALTH_TIMEOUT", "PROXY_PATHS", "STATIC", "SPA_FALLBACK", "ALLOW_CIDRS",
+    "CLIENT_MAX_BODY_MB", "APP_EGRESS", "APP_HOST_ENV", "APP_PORT_ENV", "ENV_REQUIRED",
+    "GITHUB_STATIC_ASSET",
+}
+
+
+def _env_names(value: str, key: str) -> tuple[str, ...]:
+    names = tuple(value.split())
+    for name in names:
+        if not _ENV_NAME_RE.match(name):
+            raise ConfigError(f"{key}: geçersiz ortam değişkeni adı '{name}'")
+    if len(set(names)) != len(names):
+        raise ConfigError(f"{key}: tekrar eden ad var")
+    return names
+
+
+def _cidrs(value: str, key: str) -> tuple[str, ...]:
+    out = []
+    for item in value.split():
+        try:
+            net = ipaddress.ip_network(item, strict=True)
+        except ValueError:
+            raise ConfigError(f"{key}: geçersiz ağ '{item}' (ör. 203.0.113.7/32)") from None
+        # Herkese açık bir blok IP kısıtını anlamsız kılar.
+        if net.prefixlen < (8 if net.version == 4 else 32):
+            raise ConfigError(f"{key}: '{item}' çok geniş (IPv4 /8, IPv6 /32 sınırı)")
+        out.append(str(net))
+    return tuple(out)
+
+
+def _load_node(v: dict[str, str]) -> NodeApp:
+    if "APP_PORT" not in v or "APP_ENTRY" not in v:
+        raise ConfigError("TYPE=node için APP_PORT ve APP_ENTRY zorunlu")
+    entry = v["APP_ENTRY"]
+    if not _ENTRY_RE.match(entry) or ".." in entry.split("/"):
+        raise ConfigError(
+            f"APP_ENTRY sürüm kökünde göreli bir .mjs/.cjs/.js dosyası olmalı: '{entry}' "
+            "(sunucuda derleme yapılmaz; TypeScript ya da paket kurulumu yok)"
+        )
+    health = v.get("HEALTH_PATH", "/healthz")
+    if not re.match(r"^/[A-Za-z0-9._~/-]*$", health):
+        raise ConfigError(f"HEALTH_PATH '/' ile başlayan basit bir yol olmalı: '{health}'")
+    static = _bool(v.get("STATIC", "no"), "STATIC")
+    default_paths = "" if static else "/"
+    proxy_paths = tuple(v.get("PROXY_PATHS", default_paths).split())
+    for prefix in proxy_paths:
+        if not _PREFIX_RE.match(prefix):
+            raise ConfigError(f"PROXY_PATHS: '/' ile başlayıp '/' ile biten önek olmalı: '{prefix}'")
+    if len(set(proxy_paths)) != len(proxy_paths):
+        raise ConfigError("PROXY_PATHS tekrar eden önek içeriyor")
+    if not proxy_paths:
+        raise ConfigError("PROXY_PATHS boş: Node uygulamasına en az bir yol iletilmeli")
+    if static and "/" in proxy_paths:
+        raise ConfigError("STATIC=yes iken PROXY_PATHS '/' içeremez (kök statik bileşenindir)")
+    if not static and proxy_paths != ("/",):
+        raise ConfigError("STATIC=no iken PROXY_PATHS yalnız '/' olabilir (her şey Node'a gider)")
+    spa = _bool(v.get("SPA_FALLBACK", "no"), "SPA_FALLBACK")
+    if spa and not static:
+        raise ConfigError("SPA_FALLBACK yalnız STATIC=yes ile kullanılabilir")
+    egress = v.get("APP_EGRESS", "localhost")
+    if egress not in EGRESS_MODES:
+        raise ConfigError(f"APP_EGRESS: {'/'.join(EGRESS_MODES)} olmalı")
+    host_env = _env_names(v.get("APP_HOST_ENV", "HOST"), "APP_HOST_ENV")
+    port_env = _env_names(v.get("APP_PORT_ENV", "PORT"), "APP_PORT_ENV")
+    if set(host_env) & set(port_env) or "NODE_ENV" in (*host_env, *port_env):
+        raise ConfigError("APP_HOST_ENV ve APP_PORT_ENV ortak ad ya da NODE_ENV içeremez")
+    static_asset = v.get("GITHUB_STATIC_ASSET", "static.tar.gz")
+    if not _ASSET_RE.match(static_asset):
+        raise ConfigError("GITHUB_STATIC_ASSET '<ad>.tar.gz' biçiminde olmalı")
+    return NodeApp(
+        port=_int(v["APP_PORT"], "APP_PORT", 1024, 65535),
+        entry=entry,
+        node_bin=_abs_path(v.get("NODE_BIN", "/usr/bin/node"), "NODE_BIN"),
+        memory_max_mb=_int(v.get("MEMORY_MAX_MB", "512"), "MEMORY_MAX_MB", 64, 65536),
+        cpu_quota_percent=_int(v.get("CPU_QUOTA_PERCENT", "100"), "CPU_QUOTA_PERCENT", 5, 6400),
+        tasks_max=_int(v.get("TASKS_MAX", "256"), "TASKS_MAX", 16, 16384),
+        health_path=health,
+        health_timeout=_int(v.get("HEALTH_TIMEOUT", "30"), "HEALTH_TIMEOUT", 3, 300),
+        proxy_paths=proxy_paths,
+        static=static,
+        spa_fallback=spa,
+        allow_cidrs=_cidrs(v.get("ALLOW_CIDRS", ""), "ALLOW_CIDRS"),
+        client_max_body_mb=_int(v.get("CLIENT_MAX_BODY_MB", "1"), "CLIENT_MAX_BODY_MB", 1, 1024),
+        egress=egress,
+        host_env=host_env,
+        port_env=port_env,
+        env_required=_env_names(v.get("ENV_REQUIRED", ""), "ENV_REQUIRED"),
+        github_static_asset=static_asset,
+    )
 
 
 @dataclass(frozen=True)
@@ -237,6 +394,19 @@ class Site:
     github_repo: str | None
     github_asset: str
     github_token_file: Path | None
+    site_type: str = "static"
+    node: NodeApp | None = None
+
+    @property
+    def is_node(self) -> bool:
+        return self.site_type == "node"
+
+    @property
+    def components(self) -> tuple[str, ...]:
+        """Yayın bileşenleri: statik sitede ``("",)`` (tek kök), Node sitesinde ``app`` [+ ``static``]."""
+        if self.node is None:
+            return ("",)
+        return ("app", "static") if self.node.static else ("app",)
 
     @property
     def slug(self) -> str:
@@ -256,7 +426,7 @@ def load_site(path: Path) -> Site:
     known = {
         "DOMAIN", "ALIASES", "CANONICAL_HOST", "SITE_USER", "TLS", "CERT_NAME", "KEEP_RELEASES",
         "REQUIRED_FILE", "MAX_ARCHIVE_MB", "MAX_FILES", "CSP", "HSTS", "SOURCE", "AUTO",
-        "GITHUB_REPO", "GITHUB_ASSET", "GITHUB_TOKEN_FILE",
+        "GITHUB_REPO", "GITHUB_ASSET", "GITHUB_TOKEN_FILE", "TYPE", *_NODE_KEYS,
     }
     unknown = sorted(set(v) - known)
     if unknown:
@@ -306,6 +476,21 @@ def load_site(path: Path) -> Site:
         raise ConfigError("GITHUB_ASSET '<ad>.tar.gz' biçiminde olmalı")
     token_file = v.get("GITHUB_TOKEN_FILE")
 
+    site_type = v.get("TYPE", "static")
+    if site_type not in SITE_TYPES:
+        raise ConfigError(f"TYPE: {'/'.join(SITE_TYPES)} olmalı")
+    node = None
+    if site_type == "node":
+        node = _load_node(v)
+        if node.static and node.github_static_asset == asset:
+            raise ConfigError("GITHUB_ASSET ile GITHUB_STATIC_ASSET aynı olamaz")
+    else:
+        stray = sorted(set(v) & _NODE_KEYS)
+        if stray:
+            raise ConfigError(f"{path}: bu anahtarlar yalnız TYPE=node ile kullanılır: {', '.join(stray)}")
+    # Node sitesinde güvenlik başlıklarını uygulama da verebilir; CSP yazılmadıysa Nginx eklemez.
+    csp_default = "" if site_type == "node" else DEFAULT_CSP
+
     return Site(
         domain=domain,
         aliases=aliases,
@@ -317,13 +502,15 @@ def load_site(path: Path) -> Site:
         required_file=required_file,
         max_archive_mb=_int(v.get("MAX_ARCHIVE_MB", "100"), "MAX_ARCHIVE_MB", 1, 2048),
         max_files=_int(v.get("MAX_FILES", "20000"), "MAX_FILES", 1, 500000),
-        csp=_nginx_safe(v.get("CSP", DEFAULT_CSP), "CSP"),
+        csp=_nginx_safe(v.get("CSP", csp_default), "CSP"),
         hsts=_nginx_safe(v.get("HSTS", "max-age=31536000"), "HSTS"),
         source=source,
         auto=auto,
         github_repo=repo,
         github_asset=asset,
         github_token_file=_abs_path(token_file, "GITHUB_TOKEN_FILE") if token_file else None,
+        site_type=site_type,
+        node=node,
     )
 
 
@@ -332,4 +519,46 @@ def check_site_against_platform(site: Site, platform: Platform) -> None:
     if clash:
         raise ConfigError(
             f"{site.domain}: korunan ad(lar) kullanılamaz: {', '.join(clash)} (PROTECTED_HOSTS)"
+        )
+    if site.node is not None:
+        port = site.node.port
+        lo, hi = platform.node_port_range
+        if not lo <= port <= hi:
+            raise ConfigError(f"{site.domain}: APP_PORT={port} NODE_PORT_RANGE ({lo}-{hi}) dışında")
+        if port in platform.forbidden_ports or port in (platform.http_port, platform.https_port):
+            raise ConfigError(f"{site.domain}: APP_PORT={port} kullanılamaz (FORBIDDEN_PORTS / Nginx portu)")
+        if site.node.memory_max_mb > platform.node_memory_budget_mb:
+            raise ConfigError(f"{site.domain}: MEMORY_MAX_MB, NODE_MEMORY_BUDGET_MB'yi aşıyor")
+        if site.node.cpu_quota_percent > platform.node_cpu_budget_percent:
+            raise ConfigError(f"{site.domain}: CPU_QUOTA_PERCENT, NODE_CPU_BUDGET_PERCENT'i aşıyor")
+
+
+def check_inventory(sites: list[Site], platform: Platform) -> None:
+    """Sitelerin birbirine göre denetimi: aynı ad, aynı port, kullanıcı ve toplam Node bütçesi."""
+    hosts: dict[str, str] = {}
+    ports: dict[int, str] = {}
+    users: dict[str, str] = {}
+    memory = cpu = 0
+    for site in sites:
+        check_site_against_platform(site, platform)
+        for h in site.all_hosts:
+            if h in hosts:
+                raise ConfigError(f"{h} hem {hosts[h]} hem {site.domain} sitesinde")
+            hosts[h] = site.domain
+        if site.site_user in users:
+            raise ConfigError(f"SITE_USER '{site.site_user}' hem {users[site.site_user]} hem {site.domain} sitesinde")
+        users[site.site_user] = site.domain
+        if site.node is not None:
+            if site.node.port in ports:
+                raise ConfigError(f"APP_PORT={site.node.port} hem {ports[site.node.port]} hem {site.domain} sitesinde")
+            ports[site.node.port] = site.domain
+            memory += site.node.memory_max_mb
+            cpu += site.node.cpu_quota_percent
+    if memory > platform.node_memory_budget_mb:
+        raise ConfigError(
+            f"Node sitelerinin bellek sınırları toplamı {memory} MB, NODE_MEMORY_BUDGET_MB={platform.node_memory_budget_mb} aşılıyor"
+        )
+    if cpu > platform.node_cpu_budget_percent:
+        raise ConfigError(
+            f"Node sitelerinin CPU sınırları toplamı %{cpu}, NODE_CPU_BUDGET_PERCENT={platform.node_cpu_budget_percent} aşılıyor"
         )

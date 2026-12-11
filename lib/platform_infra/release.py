@@ -1,4 +1,4 @@
-"""Statik site sürümleri: doğrula -> aç -> atomik geçiş -> eskileri temizle -> geri al.
+"""Site sürümleri: doğrula -> aç -> atomik geçiş -> (Node: yeniden başlat + sağlık) -> temizle -> geri al.
 
 Bütün yayın yolları (elle yerel arşiv, elle GitHub Release, otomatik çekme, otomatik itme)
 sonunda ``install_archive`` çağırır; doğrulama ve geçiş kuralları tek yerdedir.
@@ -9,6 +9,12 @@ Dizin düzeni (``<kök>/<alan>/``):
     releases/<id>/                       (açılmış sürümler; son KEEP_RELEASES tanesi tutulur)
     incoming/                            (itme ve elle kopyalama için gelen kutusu; Nginx göremez)
     state/                               (kilit, sürüm kayıtları, geçmiş; Nginx göremez)
+
+Node sitesinde (TYPE=node) aynı düzen bileşen başına bir alt dizindedir:
+``<alan>/app/`` (Node süreci; ``current`` yeniden başlatmada okunur) ve isteğe bağlı
+``<alan>/static/`` (Nginx'in sunduğu dosyalar). ``app`` bileşeninde geçişten sonra servis
+yeniden başlatılır ve sağlık denetimi yapılır; başarısızsa ``current`` önceki sürüme döner,
+servis yeniden başlatılır ve yayın hata ile biter (otomatik geri dönüş).
 
 Bu modül site kullanıcısı olarak çalışır; root gerektirmez ve root olarak çalışmayı reddeder
 (CLI'da ``--allow-root`` ile açıkça izin verilmedikçe).
@@ -31,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from . import service
 from .config import Platform, Site
 
 _RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -75,8 +82,25 @@ class SitePaths:
         return self.state / "lock"
 
 
-def site_paths(site: Site, platform: Platform) -> SitePaths:
-    return SitePaths(platform.sites_root / site.domain)
+def site_paths(site: Site, platform: Platform, component: str = "") -> SitePaths:
+    """Bir sitenin (statik) ya da Node sitesindeki bir bileşenin (``app``/``static``) sürüm dizini."""
+    root = platform.sites_root / site.domain
+    if not site.is_node:
+        if component:
+            raise ReleaseError(f"{site.domain} statik bir site; bileşen (--component) verilmez")
+        return SitePaths(root)
+    if not component:
+        raise ReleaseError(f"{site.domain} bir Node sitesi; bileşen gerekli: {', '.join(site.components)}")
+    if component not in site.components:
+        raise ReleaseError(f"{site.domain}: bilinmeyen bileşen '{component}' (geçerli: {', '.join(site.components)})")
+    return SitePaths(root / component)
+
+
+def required_file(site: Site, component: str = "") -> str:
+    if component == "app":
+        assert site.node is not None
+        return site.node.entry
+    return site.required_file
 
 
 def _now() -> str:
@@ -260,12 +284,16 @@ def install_archive(
     *,
     label: str | None = None,
     source: str = "manual",
+    component: str = "",
 ) -> dict:
     """Arşivi doğrular, yeni sürüm olarak açar ve ``current``'ı ona çevirir.
 
-    Aynı içerik (aynı sha256) zaten yayındaysa hiçbir şey yapmaz.
+    Aynı içerik (aynı sha256) zaten yayındaysa hiçbir şey yapmaz. Node uygulamasında
+    (``component="app"``) yeni sürüm sağlıklı açılmazsa önceki sürüme dönülür ve
+    ``ReleaseError`` yükseltilir.
     """
-    paths = site_paths(site, platform)
+    paths = site_paths(site, platform, component)
+    needed = required_file(site, component)
     _check_layout(paths)
     expected = parse_sha256(expected_sha256)
     archive = Path(archive)
@@ -287,7 +315,9 @@ def install_archive(
             if meta.get("sha256") == actual:
                 _switch_current(paths, meta["id"])
                 _append_history(paths, {"event": "activate", "at": _now(), "id": meta["id"], "previous": live, "source": source, "reused": True})
-                return {"status": "activated", "id": meta["id"], "sha256": actual, "previous": live, "pruned": [], "reused": True}
+                health = _activate(site, platform, paths, component, meta["id"], live, source)
+                result = {"status": "activated", "id": meta["id"], "sha256": actual, "previous": live, "pruned": [], "reused": True}
+                return _with_health(result, health)
 
         stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         base = f"{stamp}-{sanitize_release_label(label)}" if label else stamp
@@ -299,13 +329,13 @@ def install_archive(
         tmp = Path(tempfile.mkdtemp(prefix=".tmp-", dir=paths.releases))
         try:
             _extract(archive, tmp, site)
-            required = tmp / site.required_file
+            required = tmp / needed
             if not required.is_file():
                 hint = ""
                 entries = [e for e in tmp.iterdir()]
-                if len(entries) == 1 and entries[0].is_dir() and (entries[0] / site.required_file).is_file():
+                if len(entries) == 1 and entries[0].is_dir() and (entries[0] / needed).is_file():
                     hint = f" (dosyalar '{entries[0].name}/' altında; arşiv kökünde olmalı)"
-                raise ReleaseError(f"arşiv kökünde {site.required_file} yok{hint}")
+                raise ReleaseError(f"arşiv kökünde {needed} yok{hint}")
             os.chmod(tmp, 0o2750)
             os.rename(tmp, final)
         except BaseException:
@@ -320,11 +350,73 @@ def install_archive(
             "label": label or "",
             "archive_bytes": archive.stat().st_size,
         }
+        if component:
+            meta["component"] = component
         (paths.meta / f"{release_id}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         _switch_current(paths, release_id)
         _append_history(paths, {"event": "activate", "at": meta["installed_at"], "id": release_id, "previous": live, "source": source})
+        health = _activate(site, platform, paths, component, release_id, live, source)
         removed = _prune(paths, site.keep_releases)
-        return {"status": "activated", "id": release_id, "sha256": actual, "previous": live, "pruned": removed}
+        return _with_health({"status": "activated", "id": release_id, "sha256": actual, "previous": live, "pruned": removed}, health)
+
+
+def _with_health(result: dict, health: service.Health | None) -> dict:
+    if health is not None:
+        result["health"] = health.detail
+    return result
+
+
+def _write_meta(paths: SitePaths, release_id: str, **changes) -> None:
+    meta = _read_meta(paths, release_id)
+    meta.update(changes)
+    for key in [k for k, v in changes.items() if v is None]:
+        meta.pop(key, None)
+    (paths.meta / f"{release_id}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _restart_and_check(site: Site, platform: Platform) -> service.Health:
+    try:
+        service.restart(site, platform)
+        return service.wait_healthy(site, platform)
+    except service.ServiceError as exc:
+        return service.Health(False, str(exc))
+
+
+def _activate(
+    site: Site, platform: Platform, paths: SitePaths, component: str, release_id: str, previous: str | None, source: str
+) -> service.Health | None:
+    """``current`` yeni sürümü gösterdikten sonra: Node uygulamasını yeniden başlat ve sağlığını denetle.
+
+    Sağlıksızsa: sürüm "failed" işaretlenir, ``current`` önceki sürüme döner (ilk yayında
+    kaldırılır ve servis durdurulur), servis yeniden başlatılır ve ``ReleaseError`` yükseltilir.
+    Statik dosyalarda (statik site ya da ``static`` bileşeni) yapılacak bir şey yoktur.
+    """
+    if component != "app":
+        return None
+    health = _restart_and_check(site, platform)
+    if health.ok:
+        _write_meta(paths, release_id, failed=None, failure=None)
+        return health
+
+    _write_meta(paths, release_id, failed=True, failure=health.detail)
+    event = {"event": "auto_rollback", "at": _now(), "failed": release_id, "reason": health.detail, "source": source}
+    if previous is not None and previous != release_id and (paths.releases / previous).is_dir():
+        _switch_current(paths, previous)
+        back = _restart_and_check(site, platform)
+        event.update({"id": previous, "previous_healthy": back.ok})
+        _append_history(paths, event)
+        state = "sağlıklı" if back.ok else f"SAĞLIKSIZ: {back.detail}"
+        raise ReleaseError(
+            f"yeni sürüm {release_id} sağlıklı açılmadı ({health.detail}); "
+            f"önceki sürüme ({previous}) geri dönüldü, servis {state}"
+        )
+    paths.current.unlink(missing_ok=True)
+    service.stop(site, platform)
+    event["id"] = None
+    _append_history(paths, event)
+    raise ReleaseError(
+        f"ilk sürüm {release_id} sağlıklı açılmadı ({health.detail}); yayında sürüm yok, servis durduruldu"
+    )
 
 
 def _prune(paths: SitePaths, keep: int) -> list[str]:
@@ -347,36 +439,43 @@ def _prune(paths: SitePaths, keep: int) -> list[str]:
     return removed
 
 
-def rollback(site: Site, platform: Platform, to: str | None = None) -> dict:
-    """``to`` verilmezse yayındakinden bir önceki (kurulum zamanına göre) sürüme döner."""
-    paths = site_paths(site, platform)
+def rollback(site: Site, platform: Platform, to: str | None = None, component: str = "") -> dict:
+    """``to`` verilmezse yayındakinden bir önceki (kurulum zamanına göre) sürüme döner.
+
+    Başarısız işaretli sürümler kendiliğinden seçilmez (``--to`` ile açıkça seçilebilir).
+    Node uygulamasında geri dönülen sürüm de sağlık denetiminden geçer; geçmezse yayındaki
+    sürüme dönülür ve hata verilir.
+    """
+    paths = site_paths(site, platform, component)
     _check_layout(paths)
     with site_lock(paths):
         live = current_release(paths)
-        ids = [m["id"] for m in list_releases(paths)]
+        releases = list_releases(paths)
+        ids = [m["id"] for m in releases if not m.get("failed") or m["id"] == live]
         if to is None:
             if live not in ids or ids.index(live) == 0:
                 raise ReleaseError("geri dönülecek daha eski bir sürüm yok")
             target = ids[ids.index(live) - 1]
         else:
             target = validate_release_id(to)
-            if target not in ids:
+            if target not in [m["id"] for m in releases]:
                 raise ReleaseError(f"sürüm yok: {target}")
         if target == live:
             return {"status": "unchanged", "id": live}
         _switch_current(paths, target)
         _append_history(paths, {"event": "rollback", "at": _now(), "id": target, "previous": live})
-        return {"status": "rolled_back", "id": target, "previous": live}
+        health = _activate(site, platform, paths, component, target, live, "rollback")
+        return _with_health({"status": "rolled_back", "id": target, "previous": live}, health)
 
 
-def ingest_incoming(site: Site, platform: Platform) -> dict:
+def ingest_incoming(site: Site, platform: Platform, component: str = "") -> dict:
     """Gelen kutusundaki en yeni tam çifti (``X.tar.gz`` + ``X.tar.gz.sha256``) yayınlar.
 
     Kural: yazan taraf önce arşivi, **en son** .sha256 dosyasını koyar; .sha256 dosyası
     "yükleme tamam" işaretidir. Nokta ile başlayan (yazılmakta olan) dosyalar yok sayılır.
     İşlenen çiftler silinir; hatalı olanlar ``incoming/failed/`` altına taşınır.
     """
-    paths = site_paths(site, platform)
+    paths = site_paths(site, platform, component)
     _check_layout(paths)
     markers = sorted(
         (p for p in paths.incoming.glob("*.tar.gz.sha256") if p.is_file() and not p.name.startswith(".")),
@@ -397,7 +496,7 @@ def ingest_incoming(site: Site, platform: Platform) -> dict:
             raise ReleaseError("sha256 dosyası çok büyük")
         expected = parse_sha256(newest.read_text(encoding="utf-8", errors="replace"), archive.name)
         label = archive.name[: -len(".tar.gz")]
-        result = install_archive(site, platform, archive, expected, label=label, source="incoming")
+        result = install_archive(site, platform, archive, expected, label=label, source="incoming", component=component)
         for p in (archive, newest):
             p.unlink(missing_ok=True)
     except ReleaseError as exc:

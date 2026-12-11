@@ -5,6 +5,10 @@ Sözleşme (site deposunun CI'ı bunu üretir): Release'te iki dosya bulunur:
     <GITHUB_ASSET>            ör. site.tar.gz  (dosyalar arşiv kökünde, kökte index.html)
     <GITHUB_ASSET>.sha256     sha256sum çıktısı ya da yalın 64 haneli hex
 
+Node sitesinde (TYPE=node) Release'te bileşen başına bir çift bulunur: ``GITHUB_ASSET`` (``app``,
+Node uygulaması) ve STATIC=yes ise ``GITHUB_STATIC_ASSET`` (``static``). Önce ``app`` yayınlanır
+(sağlık denetimi ve gerekirse otomatik geri dönüşle); ``app`` başarısızsa ``static``'e dokunulmaz.
+
 Akış: Release bilgisi -> önce küçük .sha256 dosyası -> yayındakiyle aynıysa dur (indirme yok)
 -> arşivi sınırlı boyutla geçici dosyaya indir -> ``release.install_archive`` (sha256 tekrar
 doğrulanır, atomik geçiş).
@@ -152,19 +156,30 @@ def _asset(release: dict, name: str) -> dict:
     raise FetchError(f"Release '{release.get('tag_name', '?')}' içinde '{name}' dosyası yok")
 
 
+def asset_name(site: Site, component: str) -> str:
+    if component == "static":
+        assert site.node is not None
+        return site.node.github_static_asset
+    return site.github_asset
+
+
 def fetch_release(
     site: Site,
     platform: Platform,
     *,
     tag: str | None = None,
     api_base: str | None = None,
+    component: str | None = None,
 ) -> dict:
     if site.source != "github-release" or site.github_repo is None:
         raise FetchError(f"{site.domain}: SOURCE=github-release değil; 'fetch' kullanılamaz")
+    if component is not None and component not in site.components:
+        raise FetchError(f"{site.domain}: bilinmeyen bileşen '{component}' (geçerli: {', '.join(c for c in site.components if c) or 'yok'})")
+    components = [component] if component is not None else list(site.components)
+    for comp in components:
+        _check_layout(site_paths(site, platform, comp))
     api = api_base or os.environ.get("PLATFORM_GITHUB_API", DEFAULT_API)
     client = GitHubClient(api, _read_token(site.github_token_file))
-    paths = site_paths(site, platform)
-    _check_layout(paths)
 
     release = client.release(site.github_repo, tag)
     if release.get("draft"):
@@ -173,13 +188,25 @@ def fetch_release(
         raise FetchError("en son Release bir ön sürüm (prerelease); otomatik yayınlanmaz")
     tag_name = str(release.get("tag_name") or "untagged")
 
-    archive_asset = _asset(release, site.github_asset)
-    sha_asset = _asset(release, site.github_asset + ".sha256")
+    # Bütün bileşenlerin dosyaları yayından ÖNCE denetlenir: eksik dosyalı bir Release yarım yayınlanmaz.
+    assets = {comp: (_asset(release, asset_name(site, comp)), _asset(release, asset_name(site, comp) + ".sha256")) for comp in components}
+    if not site.is_node:
+        return _fetch_component(client, site, platform, "", assets[""], tag_name)
+    results = {}
+    for comp in components:
+        results[comp] = _fetch_component(client, site, platform, comp, assets[comp], tag_name)
+    changed = any(r["status"] != "unchanged" for r in results.values())
+    return {"status": "activated" if changed else "unchanged", "tag": tag_name, "components": results}
 
+
+def _fetch_component(client: GitHubClient, site: Site, platform: Platform, component: str, pair, tag_name: str) -> dict:
+    archive_asset, sha_asset = pair
+    name = asset_name(site, component)
+    paths = site_paths(site, platform, component)
     with tempfile.TemporaryFile(dir=paths.state) as fh:
         client.download(sha_asset, fh, max_bytes=1024)
         fh.seek(0)
-        expected = parse_sha256(fh.read().decode("utf-8", errors="replace"), site.github_asset)
+        expected = parse_sha256(fh.read().decode("utf-8", errors="replace"), name)
 
     live = current_release(paths)
     if live is not None and _read_meta(paths, live).get("sha256") == expected:
@@ -189,7 +216,9 @@ def fetch_release(
     try:
         with os.fdopen(fd, "wb") as out:
             client.download(archive_asset, out, max_bytes=site.max_archive_mb * 1024 * 1024)
-        result = install_archive(site, platform, Path(tmp_name), expected, label=tag_name, source=f"github-release:{tag_name}")
+        result = install_archive(
+            site, platform, Path(tmp_name), expected, label=tag_name, source=f"github-release:{tag_name}", component=component
+        )
     finally:
         Path(tmp_name).unlink(missing_ok=True)
     result["tag"] = tag_name

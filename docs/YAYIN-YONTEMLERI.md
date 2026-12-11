@@ -23,6 +23,10 @@ doğrulama ve geri alma aynı kalır.
 Paketi hangi araç ürettiği önemsiz: Astro, Hugo, Vite, elle yazılmış HTML. Örnek CI tanımları
 [`examples/github-actions/`](../examples/github-actions/) altında.
 
+**Node siteleri:** Aynı yöntemler bileşen başına çalışır (`--component app|static`; GitHub Release'te
+`GITHUB_ASSET` + `GITHUB_STATIC_ASSET`). Uygulama bileşeninde geçişten sonra servis yeniden başlatılır,
+sağlık denetimi yapılır, başarısızsa önceki sürüme dönülür. Bkz. [NODE-SITELER.md](NODE-SITELER.md).
+
 ## Yöntemler
 
 | # | Yöntem | Tetikleyen | Sunucuya giriş | GitHub'da tutulan gizli bilgi | Gerekenler |

@@ -4,7 +4,7 @@
 Description=platform-infra: {{DOMAIN}} gelen kutusunu izle
 
 [Path]
-PathExistsGlob={{SITE_ROOT}}/incoming/*.tar.gz.sha256
+{{INGEST_GLOBS}}
 Unit=platform-{{SLUG}}-ingest.service
 
 [Install]

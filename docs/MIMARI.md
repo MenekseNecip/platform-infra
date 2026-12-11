@@ -59,6 +59,7 @@ Statik sitede veri yoktur; taşınan tek şey içeriktir.
 | Birimler | `/etc/systemd/system/platform-<alan-tireli>-{pull,ingest}.*` | root; site kullanıcısıyla çalışır |
 | Belirteç (isteğe bağlı) | `/etc/platform/secrets/<alan>.github-token` | `site-x` 0400 |
 | Günlük | `/var/log/nginx/<alan>.{access,error}.log` | Nginx (logrotate mevcut kuralı) |
+| Node sitesi (ek) | `app/` ve `static/` bileşenleri, `platform-<…>-app.service`, polkit kuralı, `/etc/platform/env/<alan>.env` | Bkz. [NODE-SITELER.md](NODE-SITELER.md) |
 
 ## Bilinen sınırlar ve sonraki adaylar
 
@@ -66,6 +67,8 @@ Statik sitede veri yoktur; taşınan tek şey içeriktir.
   - PLAT-07'de karar verilecek.
   - Etking deposundaki ixirhost DNS-01 kancası `api.booy.com.tr` adına kısıtlıdır. Platforma taşınırsa bu depoya kopyalanıp alan listesiyle genelleştirilir; Etking'in kancası değişmez.
 - **Otomatik itme (A2):** Yayın kullanıcısı ve `rrsync` kurulumu yazılmadı.
-- **Dinamik site şablonu** (Compose + ters proxy) yazılmadı.
+- **Node siteleri** (PLAT-15) hazır: [NODE-SITELER.md](NODE-SITELER.md). Geçişte tek süreç yeniden başlar
+  (birkaç saniye 502); kesintisiz (mavi/yeşil) geçiş yazılmadı. WebSocket iletimi yok (gerekirse şablona eklenir).
+- **Konteyner siteleri** (Compose/Coolify) yazılmadı; karar PLAT-13.
 - **Yedek:** `/etc/platform`, `/srv/sites/*/state` ve sertifikalar MIG-01b/PLAT-11 kapsamında yedeklenir. İçerik GitHub Release'lerden yeniden üretilebilir.
 - **`add` başarısız olursa:** `nginx -t` hatasında systemd birim dosyaları geri alınır, ama `daemon-reload` tekrarlanmaz. Bu zararsızdır; birimler etkin değildir.

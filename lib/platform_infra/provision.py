@@ -8,12 +8,17 @@ Varsayılan **yalnız plan**dır: yapılacak her adım yazdırılır, hiçbir ş
   ``PROTECTED_HOSTS`` (ör. api.booy.com.tr) hiçbir zaman kullanılmaz.
 * Nginx değişikliği ``nginx -t`` geçmezse yazılan dosyalar eski hâline döndürülür, reload yapılmaz.
 * Site verisi (``releases/``) ``remove`` ile silinmez.
+
+Node sitesinde (TYPE=node) ek olarak: bileşen dizinleri (``app/``, ``static/``), gizli ortam
+dosyası (yoksa boş oluşturulur; varsa **asla** üzerine yazılmaz ve içeriği okunup yazdırılmaz),
+uygulama birimi (etkinleştirilir; ilk sürüm gelene kadar başlamaz) ve polkit kuralı.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import socket
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,11 +26,15 @@ from pathlib import Path
 from .config import ConfigError, Platform, Site, check_site_against_platform
 from .release import site_paths
 from .render import (
+    JS_MANAGED_MARKER,
     MANAGED_MARKER,
     RenderedFile,
     nginx_enabled_link,
+    app_unit_name,
+    env_file,
     nginx_site_path,
     render_nginx_site,
+    render_polkit,
     render_snippets,
     render_units,
     unit_names,
@@ -61,8 +70,8 @@ def _run(plan: Plan, argv: list[str], *, check: bool = True) -> subprocess.Compl
 def _is_managed(path: Path) -> bool:
     try:
         with open(path, encoding="utf-8") as fh:
-            return fh.readline().startswith(MANAGED_MARKER)
-    except OSError:
+            return fh.readline().startswith((MANAGED_MARKER, JS_MANAGED_MARKER))
+    except (OSError, UnicodeDecodeError):
         return False
 
 
@@ -162,24 +171,38 @@ def add_site(
             )
 
     # 1) Site kullanıcısı: giriş kabuğu yok, ev dizini site kökü.
-    paths = site_paths(site, platform)
+    site_root = platform.sites_root / site.domain
     exists = _run(plan, ["getent", "passwd", site.site_user], check=False)
     if exists is None or exists.returncode != 0:
         _run(plan, ["useradd", "--system", "--user-group", "--no-create-home",
-                    "--home-dir", str(paths.root), "--shell", "/usr/sbin/nologin", site.site_user])
+                    "--home-dir", str(site_root), "--shell", "/usr/sbin/nologin", site.site_user])
 
     # 2) Dizinler. Site kökü ve releases: sahibi site kullanıcısı, grubu WEB_GROUP, setgid (Nginx
     #    yalnız okur; başka site kullanıcıları göremez). incoming/state yalnız site kullanıcısının.
     owner = f"{site.site_user}:{platform.web_group}"
-    for directory, mode, own in (
+    private = f"{site.site_user}:{site.site_user}"
+    dirs = [
         (platform.sites_root, "0755", "root:root"),
         (platform.acme_root, "0755", "root:root"),
-        (paths.root, "2750", owner),
-        (paths.releases, "2750", owner),
-        (paths.incoming, "0700", f"{site.site_user}:{site.site_user}"),
-        (paths.state, "0700", f"{site.site_user}:{site.site_user}"),
-    ):
+        (site_root, "2750", owner),
+    ]
+    for comp in site.components:
+        # Node uygulamasının kodu (app/) Nginx'e kapalıdır (grup site kullanıcısının kendisi);
+        # statik dosyalar (statik site ya da static/) Nginx grubuyla okunur.
+        cpaths = site_paths(site, platform, comp)
+        group_owner = private if comp == "app" else owner
+        if comp:
+            dirs.append((cpaths.root, "2750", group_owner))
+        dirs += [
+            (cpaths.releases, "2750", group_owner),
+            (cpaths.incoming, "0700", private),
+            (cpaths.state, "0700", private),
+        ]
+    for directory, mode, own in dirs:
         _run(plan, ["install", "-d", "-m", mode, "-o", own.split(":")[0], "-g", own.split(":")[1], str(directory)])
+
+    if site.node is not None:
+        _prepare_node(plan, site, platform)
 
     # 3) Platform ve site tanımı sunucuya (/etc/platform/); CLI ve birimler bunları okur.
     backups: dict[Path, bytes | None] = {}
@@ -195,9 +218,15 @@ def add_site(
     ]
     _write_managed(plan, conf_files, backups)
 
-    # 4) systemd birimleri (yazılır ama ETKİNLEŞTİRİLMEZ; bkz. set_auto).
+    # 4) systemd birimleri (yayın birimleri yazılır ama ETKİNLEŞTİRİLMEZ; bkz. set_auto).
+    #    Node sitesinde uygulama birimi etkinleştirilir (açılışta başlar) ama ilk sürüm gelene
+    #    kadar ConditionPathExists nedeniyle çalışmaz; polkit kuralı da burada yazılır.
     if _write_managed(plan, render_units(site, platform), backups):
         _run(plan, ["systemctl", "daemon-reload"])
+    rule = render_polkit(site, platform)
+    if rule is not None:
+        _write_managed(plan, [rule], backups)
+        _run(plan, ["systemctl", "enable", app_unit_name(site)])
 
     # 5) Nginx: ortak parçalar + site dosyası + sites-enabled bağlantısı; nginx -t; reload.
     nginx_files = render_snippets(platform) + [render_nginx_site(site, platform)]
@@ -222,6 +251,70 @@ def add_site(
     return plan
 
 
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def _prepare_node(plan: Plan, site: Site, platform: Platform) -> None:
+    """Node çalışma zamanı, port ve gizli ortam dosyası (içerik okunmaz, yazdırılmaz)."""
+    node = site.node
+    assert node is not None
+    plan.note(f"? {node.node_bin} çalıştırılabilir olmalı (sunucuda derleme yapılmaz; Node ikili kurulum ayrı görev)")
+    if plan.apply and not os.access(node.node_bin, os.X_OK):
+        raise ProvisionError(f"Node bulunamadı ya da çalıştırılamıyor: {node.node_bin} (NODE_BIN)")
+    unit = app_unit_name(site)
+    plan.note(f"? 127.0.0.1:{node.port} boş olmalı (ya da {unit} kullanıyor olmalı)")
+    if plan.apply and _port_in_use(node.port):
+        active = _run(plan, ["systemctl", "is-active", "--quiet", unit], check=False)
+        if active is None or active.returncode != 0:
+            raise ProvisionError(f"127.0.0.1:{node.port} başka bir süreç tarafından kullanılıyor (APP_PORT)")
+
+    env_dir = platform.config_dir / "env"
+    path = env_file(site, platform)
+    _run(plan, ["install", "-d", "-m", "0700", "-o", "root", "-g", "root", str(env_dir)])
+    if path.exists():
+        plan.note(f"= {path} (var; dokunulmaz, içeriği okunmaz)")
+        return
+    plan.note(f"+ {path} (boş, root 0600; gizli değerleri yönetici elle yazar)")
+    if plan.apply:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"# {site.domain} Node uygulamasının ortam değişkenleri (ANAHTAR=değer).\n"
+                "# Gizli bilgiler yalnız burada durur: depoya, günlüğe ve rapora yazılmaz.\n"
+                "# Dinleme adresi, port ve NODE_ENV platform tarafından zorla verilir; burada yazılsa da geçmez.\n"
+            )
+        try:
+            os.chown(path, 0, 0)
+        except PermissionError:
+            if not os.environ.get("PLATFORM_TEST_ALLOW_NONROOT"):
+                raise
+
+
+def env_keys(site: Site, platform: Platform) -> list[str] | None:
+    """Ortam dosyasındaki ANAHTAR adları (değerler okunup döndürülmez). Okunamazsa None."""
+    try:
+        text = env_file(site, platform).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    keys = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key = line.split("=", 1)[0].strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        keys.append(key)
+    return keys
+
+
 def remove_site(site: Site, platform: Platform, *, apply: bool = False) -> Plan:
     """Siteyi yayından kaldırır: otomatik yayını kapatır, sites-enabled bağlantısını siler,
     nginx -t + reload. Site dosyaları, sürümler ve kullanıcı yerinde kalır (geri açmak: ``add``)."""
@@ -238,7 +331,11 @@ def remove_site(site: Site, platform: Platform, *, apply: bool = False) -> Plan:
         _nginx_test_and_reload(plan, {}, [])
     else:
         plan.note(f"= {link} zaten yok")
-    plan.note(f"Veri korunur: {site_paths(site, platform).root}")
+    if site.is_node:
+        # Önce Nginx kapanır, sonra uygulama durur ve açılışta başlamaz; birim, kural ve ortam
+        # dosyası yerinde kalır (geri açmak: add).
+        _run(plan, ["systemctl", "disable", "--now", app_unit_name(site)], check=False)
+    plan.note(f"Veri korunur: {platform.sites_root / site.domain}")
     return plan
 
 

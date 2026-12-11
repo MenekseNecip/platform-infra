@@ -11,8 +11,17 @@ User={{SITE_USER}}
 Group={{SITE_USER}}
 ExecStart={{CLI_PATH}} release ingest {{DOMAIN}}
 ReadWritePaths={{SITE_ROOT}}
+{{#unless NODE}}
 RestrictAddressFamilies=AF_UNIX
 PrivateNetwork=yes
+{{/unless NODE}}
+{{#if NODE}}
+# Node sitesi: sürüm geçişinde servis D-Bus ile yeniden başlatılır ve sağlık denetimi
+# 127.0.0.1 üzerinden yapılır; dış ağ yine kapalı.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressAllow=localhost
+IPAddressDeny=any
+{{/if NODE}}
 TimeoutStartSec=10min
 NoNewPrivileges=yes
 ProtectSystem=strict
