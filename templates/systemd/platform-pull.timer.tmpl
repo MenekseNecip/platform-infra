@@ -1,0 +1,12 @@
+{{MARKER}} unit pull-timer {{DOMAIN}}
+[Unit]
+Description=platform-infra: {{DOMAIN}} GitHub Release yoklaması
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=30s
+Unit=platform-{{SLUG}}-pull.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+{{MARKER}} unit ingest-path {{DOMAIN}}
+# .sha256 dosyası "yükleme tamam" işaretidir: yazan taraf onu en son koyar.
+[Unit]
+Description=platform-infra: {{DOMAIN}} gelen kutusunu izle
+
+[Path]
+PathExistsGlob={{SITE_ROOT}}/incoming/*.tar.gz.sha256
+Unit=platform-{{SLUG}}-ingest.service
+
+[Install]
+WantedBy=paths.target

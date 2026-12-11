@@ -1,0 +1,7 @@
+{{MARKER}} snippet platform-acme
+# ACME HTTP-01 doğrulaması (certbot --webroot -w {{ACME_ROOT}}). Tüm platform siteleri paylaşır.
+location ^~ /.well-known/acme-challenge/ {
+    root {{ACME_ROOT}};
+    default_type text/plain;
+    try_files $uri =404;
+}

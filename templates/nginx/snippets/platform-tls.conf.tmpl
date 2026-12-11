@@ -1,0 +1,7 @@
+{{MARKER}} snippet platform-tls
+# Platform sitelerinin ortak TLS ayarları.
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_session_cache shared:platform_ssl:10m;
+ssl_session_timeout 1d;
+ssl_session_tickets off;

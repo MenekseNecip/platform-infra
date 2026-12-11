@@ -1,0 +1,25 @@
+{{MARKER}} default-server
+# Yalnız MANAGE_DEFAULT_SERVER=yes olan sunucularda (ör. boş bir VPS) kurulur.
+# booy-prod'da bu görev Etking'in booy-api dosyasındadır; orada KURULMAZ.
+server {
+    listen {{HTTP_LISTEN}} default_server;
+    server_name _;
+    server_tokens off;
+    include {{SNIPPETS}}/platform-acme.conf;
+    location / {
+        return 444;
+    }
+}
+
+server {
+{{#if HTTP2_SOCKET}}
+    # HTTP/2 bu yuvada bir kez, burada açılır; site dosyaları "listen ... ssl;" yazar.
+    listen {{HTTPS_LISTEN}} ssl http2 default_server;
+{{/if HTTP2_SOCKET}}
+{{#if HTTP2_DIRECTIVE}}
+    listen {{HTTPS_LISTEN}} ssl default_server;
+    http2 on;
+{{/if HTTP2_DIRECTIVE}}
+    server_name _;
+    ssl_reject_handshake on;
+}

@@ -1,0 +1,47 @@
+# ÖRNEK — site deposunda .github/workflows/release.yml olarak kullanılır (ör. etking-web).
+# Etiket (v*) itildiğinde siteyi derler ve GitHub Release'e platform sözleşmesine uygun
+# iki dosya yükler: site.tar.gz (dosyalar arşiv kökünde, kökte index.html) + site.tar.gz.sha256.
+# Sunucu bu Release'i elle (platform-site fetch --tag) ya da otomatik çekme ile alır.
+# Sunucuya erişim ve sunucu anahtarı GEREKMEZ.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # yalnız Release oluşturmak için
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # --- Derleme: sitenin aracına göre değiştirin (Astro/Vite örneği) ---
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build          # çıktı: dist/
+      # -------------------------------------------------------------------
+
+      - name: Paket ve sağlama toplamı
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          # Sembolik bağlantılar platformda reddedilir; derleme çıktısında olmamalı.
+          if find dist -type l | grep -q .; then echo "dist içinde sembolik bağlantı var" >&2; exit 1; fi
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' \
+              -C dist -czf site.tar.gz .
+          sha256sum site.tar.gz > site.tar.gz.sha256
+          cat site.tar.gz.sha256
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" site.tar.gz site.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)

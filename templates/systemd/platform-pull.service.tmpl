@@ -1,0 +1,37 @@
+{{MARKER}} unit pull {{DOMAIN}}
+# {{DOMAIN}}: GitHub Release'ten son sürümü çeker (yalnız değiştiyse yayınlar).
+# Etkinleştirme: platform-site auto {{DOMAIN}} pull --apply  (timer ile birlikte)
+[Unit]
+Description=platform-infra: {{DOMAIN}} GitHub Release çekme
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists={{CONFIG_DIR}}/sites/{{DOMAIN}}.conf
+
+[Service]
+Type=oneshot
+User={{SITE_USER}}
+Group={{SITE_USER}}
+ExecStart={{CLI_PATH}} fetch {{DOMAIN}}
+ReadWritePaths={{SITE_ROOT}}
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+TimeoutStartSec=10min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0027

@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""platform-site — ortak web yayın altyapısının tek komutu.
+
+Tanımlar (öncelik sırasıyla):
+  --platform DOSYA / --site DOSYA   açıkça verilen dosya (depodaki inventory/... için)
+  $PLATFORM_CONFIG_DIR/platform.conf ve .../sites/<alan>.conf  (sunucuda; varsayılan /etc/platform)
+
+Komutlar (ayrıntı: docs/YAYIN-YONTEMLERI.md):
+  check                        envanteri doğrula (root gerekmez, sunucuya dokunmaz)
+  render <alan>                üretilecek Nginx ve systemd dosyalarını yazdır
+  add <alan> [--apply]         siteyi sunucuda aç (varsayılan: yalnız plan)
+  remove <alan> [--apply]      siteyi yayından kaldır (veri kalır)
+  auto <alan> off|pull|incoming [--apply]   otomatik yayın modunu seç
+  release install <alan> ARŞİV (--sha256 HEX | --sha256-file DOSYA) [--label AD]
+  release ingest <alan>        gelen kutusundaki son arşivi yayınla
+  release list <alan>          sürümleri listele (* yayında)
+  release rollback <alan> [--to SÜRÜM]
+  fetch <alan> [--tag ETİKET]  GitHub Release'ten çek ve yayınla
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from platform_infra import config, provision, release, render  # noqa: E402
+from platform_infra.fetch import fetch_release  # noqa: E402
+
+
+def _config_dir() -> Path:
+    return Path(os.environ.get("PLATFORM_CONFIG_DIR", "/etc/platform"))
+
+
+def _platform_file(args) -> Path:
+    return Path(args.platform) if args.platform else _config_dir() / "platform.conf"
+
+
+def _site_file(args) -> Path:
+    if args.site:
+        return Path(args.site)
+    domain = config.validate_hostname(args.domain)
+    return _config_dir() / "sites" / f"{domain}.conf"
+
+
+def _load(args) -> tuple[config.Platform, config.Site, Path, Path]:
+    pfile = _platform_file(args)
+    platform = config.load_platform(pfile)
+    sfile = _site_file(args)
+    site = config.load_site(sfile)
+    if getattr(args, "domain", None) and site.domain != args.domain:
+        raise config.ConfigError(f"{sfile} '{site.domain}' sitesini tanımlıyor, '{args.domain}' değil")
+    config.check_site_against_platform(site, platform)
+    return platform, site, pfile, sfile
+
+
+def _print_plan(plan: provision.Plan) -> None:
+    head = "UYGULANDI" if plan.apply else "PLAN (hiçbir şey değişmedi; uygulamak için --apply)"
+    print(head)
+    for step in plan.steps:
+        print("  " + step)
+
+
+def cmd_check(args) -> int:
+    inv = Path(args.inventory)
+    platform = config.load_platform(inv / "platform.conf")
+    sites = sorted((inv / "sites").glob("*.conf"))
+    hosts: dict[str, str] = {}
+    for sfile in sites:
+        site = config.load_site(sfile)
+        config.check_site_against_platform(site, platform)
+        for h in site.all_hosts:
+            if h in hosts:
+                raise config.ConfigError(f"{h} hem {hosts[h]} hem {site.domain} sitesinde")
+            hosts[h] = site.domain
+        render.render_nginx_site(site, platform)
+        render.render_units(site, platform)
+        print(f"ok  {site.domain}  ({site.source}, AUTO={site.auto}, TLS={site.tls}, KEEP_RELEASES={site.keep_releases})")
+    render.render_snippets(platform)
+    print(f"ok  {platform.name}: LISTEN_ADDR={platform.listen_addr}, {len(sites)} site")
+    return 0
+
+
+def cmd_render(args) -> int:
+    platform, site, _, _ = _load(args)
+    files = [render.render_nginx_site(site, platform), *render.render_snippets(platform), *render.render_units(site, platform)]
+    for f in files:
+        print(f"##### {f.path}")
+        print(f.content)
+    return 0
+
+
+def cmd_add(args) -> int:
+    platform, site, pfile, sfile = _load(args)
+    _print_plan(provision.add_site(site, platform, sfile, pfile, apply=args.apply))
+    return 0
+
+
+def cmd_remove(args) -> int:
+    platform, site, _, _ = _load(args)
+    _print_plan(provision.remove_site(site, platform, apply=args.apply))
+    return 0
+
+
+def cmd_auto(args) -> int:
+    platform, site, _, _ = _load(args)
+    _print_plan(provision.set_auto(site, platform, args.mode, apply=args.apply))
+    return 0
+
+
+def _emit(result: dict) -> int:
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_release(args) -> int:
+    release.refuse_root(args.allow_root)
+    platform, site, _, _ = _load(args)
+    if args.action == "install":
+        if bool(args.sha256) == bool(args.sha256_file):
+            raise release.ReleaseError("--sha256 ya da --sha256-file (yalnız biri) gerekli")
+        expected = args.sha256 or release.parse_sha256(
+            Path(args.sha256_file).read_text(encoding="utf-8"), Path(args.archive).name
+        )
+        return _emit(release.install_archive(site, platform, Path(args.archive), expected, label=args.label, source="manual"))
+    if args.action == "ingest":
+        return _emit(release.ingest_incoming(site, platform))
+    if args.action == "rollback":
+        return _emit(release.rollback(site, platform, args.to))
+    if args.action == "list":
+        paths = release.site_paths(site, platform)
+        live = release.current_release(paths)
+        for meta in release.list_releases(paths):
+            mark = "*" if meta["id"] == live else " "
+            print(f"{mark} {meta['id']}  {meta.get('installed_at', '')}  {meta.get('source', '')}")
+        return 0
+    raise AssertionError(args.action)
+
+
+def cmd_fetch(args) -> int:
+    release.refuse_root(args.allow_root)
+    platform, site, _, _ = _load(args)
+    return _emit(fetch_release(site, platform, tag=args.tag))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="platform-site", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--platform", help="platform.conf yolu (varsayılan: $PLATFORM_CONFIG_DIR/platform.conf)")
+    p.add_argument("--site", help="site tanımı yolu (varsayılan: $PLATFORM_CONFIG_DIR/sites/<alan>.conf)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("check", help="envanteri doğrula")
+    c.add_argument("inventory", help="inventory/<sunucu> dizini")
+    c.set_defaults(func=cmd_check)
+
+    for name, func, helptext in (
+        ("render", cmd_render, "üretilecek dosyaları yazdır"),
+        ("add", cmd_add, "siteyi sunucuda aç"),
+        ("remove", cmd_remove, "siteyi yayından kaldır"),
+    ):
+        s = sub.add_parser(name, help=helptext)
+        s.add_argument("domain")
+        if name != "render":
+            s.add_argument("--apply", action="store_true", help="planı uygula (root)")
+        s.set_defaults(func=func)
+
+    a = sub.add_parser("auto", help="otomatik yayın modu")
+    a.add_argument("domain")
+    a.add_argument("mode", choices=config.AUTO_MODES)
+    a.add_argument("--apply", action="store_true")
+    a.set_defaults(func=cmd_auto)
+
+    r = sub.add_parser("release", help="sürüm işlemleri (site kullanıcısıyla)")
+    r.add_argument("--allow-root", action="store_true")
+    rs = r.add_subparsers(dest="action", required=True)
+    ri = rs.add_parser("install")
+    ri.add_argument("domain")
+    ri.add_argument("archive")
+    ri.add_argument("--sha256")
+    ri.add_argument("--sha256-file")
+    ri.add_argument("--label")
+    for name in ("ingest", "list"):
+        rs.add_parser(name).add_argument("domain")
+    rr = rs.add_parser("rollback")
+    rr.add_argument("domain")
+    rr.add_argument("--to")
+    r.set_defaults(func=cmd_release)
+
+    f = sub.add_parser("fetch", help="GitHub Release'ten çek (site kullanıcısıyla)")
+    f.add_argument("domain")
+    f.add_argument("--tag")
+    f.add_argument("--allow-root", action="store_true")
+    f.set_defaults(func=cmd_fetch)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except (config.ConfigError, release.ReleaseError, provision.ProvisionError, render.RenderError) as exc:
+        print(f"hata: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,33 @@
+# ÖRNEK — YALNIZ A2 (otomatik itme) seçilirse. Varsayılan DEĞİL; bkz. docs/YAYIN-YONTEMLERI.md.
+# GitHub'da sunucuya yazabilen bir SSH anahtarı tutulmasını gerektirir. Sunucu tarafında ayrı
+# yayın kullanıcısı + rrsync ile yalnız /srv/sites/<alan>/incoming/ yazılabilir olmalıdır
+# (o kurulum henüz yazılmadı).
+name: push-to-server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  push:
+    runs-on: ubuntu-24.04
+    environment: production   # GitHub ortam koruması: elle onay
+    steps:
+      - uses: actions/checkout@v4
+      # ... derleme ve paketleme release-static-site.yml'deki gibi; site.tar.gz + .sha256 üretir ...
+      - name: Gelen kutusuna yükle (.sha256 EN SON)
+        env:
+          SSH_KEY: ${{ secrets.PLATFORM_PUSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PLATFORM_KNOWN_HOSTS }}
+          TARGET: ${{ vars.PLATFORM_PUSH_TARGET }}   # ör. deploy-etking@sunucu
+          PORT: ${{ vars.PLATFORM_PUSH_PORT }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          name="${GITHUB_SHA::12}"
+          cp site.tar.gz "$name.tar.gz"
+          sed "s/site.tar.gz/$name.tar.gz/" site.tar.gz.sha256 > "$name.tar.gz.sha256"
+          # rsync önce gizli geçici adla yazar, sonra yeniden adlandırır; .path birimi yalnız .sha256'yı izler.
+          rsync -e "ssh -p $PORT" "$name.tar.gz" "$TARGET:"
+          rsync -e "ssh -p $PORT" "$name.tar.gz.sha256" "$TARGET:"

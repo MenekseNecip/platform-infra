@@ -1,0 +1,41 @@
+{{MARKER}} snippet platform-static
+# Statik sitelerin ortak sunum kuralları. add_header YOK (sunucu düzeyindeki güvenlik
+# başlıkları miras kalsın diye); önbellek süreleri "expires" ile verilir.
+index index.html;
+charset utf-8;
+client_max_body_size 1k;
+
+# Statik site: yalnız GET ve HEAD.
+if ($request_method !~ ^(GET|HEAD)$) {
+    return 405;
+}
+
+# Gizli dosyalar (.git, .env vb.) sunulmaz.
+location ~ /\.(?!well-known/) {
+    return 404;
+}
+
+# Adında içerik özeti olan derleme çıktıları (ör. /assets/app.3f9c2a1b.js) uzun süre önbellekte kalır.
+location ~* "\.[0-9a-f]{8,}\.(?:css|js|mjs|woff2?|png|jpe?g|gif|webp|avif|svg)$" {
+    expires 1y;
+    access_log off;
+    try_files $uri =404;
+}
+
+location ~* \.(?:css|js|mjs|woff2?|ttf|otf|png|jpe?g|gif|webp|avif|svg|ico|txt|xml|pdf)$ {
+    expires 7d;
+    access_log off;
+    try_files $uri =404;
+}
+
+# HTML her istekte yeniden doğrulanır (yeni sürüm hemen görünür).
+location / {
+    expires -1;
+    try_files $uri $uri/ $uri.html =404;
+}
+
+error_page 404 /404.html;
+location = /404.html {
+    internal;
+    expires -1;
+}
