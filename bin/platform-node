@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""platform-node — Node çalışma ortamını sunucuya kurar ve geri alır (PLAT-16).
+
+  install ARŞİV [--shasums F] [--signature F] [--keyring F] [--root /opt] [--apply]
+      Resmi node-vX.Y.Z-linux-<arch>.tar.xz'i imza (gpgv) ve sha256 ile doğrular,
+      <root>/node/vX.Y.Z'ye açar, <root>/node-<ana sürüm> bağlantısını atomik olarak çevirir.
+      Varsayılan dosyalar arşivin yanında: SHASUMS256.txt, SHASUMS256.txt.sig, release-keys.kbx.
+  rollback --major 26 [--apply]    bağlantıyı önceki kuruluma döndürür (ilk kurulumda kaldırır)
+  remove vX.Y.Z [--apply]          kullanılmayan bir sürümün dizinini siler
+  status                           bağlantılar ve kurulu sürümler
+
+Varsayılan yalnız plandır; --apply root ister. PATH, /usr/bin ve servisler değişmez; ağ kullanılmaz.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+
+from platform_infra import runtime  # noqa: E402
+
+
+def _print(plan: runtime.Plan) -> None:
+    print("UYGULANDI" if plan.apply else "PLAN (hiçbir şey değişmedi; uygulamak için --apply)")
+    for step in plan.steps:
+        print("  " + step)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="platform-node", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default="/opt", help="kurulum kökü (varsayılan /opt)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("install")
+    i.add_argument("archive")
+    i.add_argument("--shasums")
+    i.add_argument("--signature")
+    i.add_argument("--keyring")
+    i.add_argument("--apply", action="store_true")
+    r = sub.add_parser("rollback")
+    r.add_argument("--major", type=int, required=True)
+    r.add_argument("--apply", action="store_true")
+    d = sub.add_parser("remove")
+    d.add_argument("version")
+    d.add_argument("--apply", action="store_true")
+    sub.add_parser("status")
+    args = p.parse_args(argv)
+    root = Path(args.root)
+    try:
+        if args.cmd == "install":
+            archive = Path(args.archive)
+            here = archive.parent
+            _print(runtime.install(
+                archive,
+                shasums=Path(args.shasums or here / "SHASUMS256.txt"),
+                signature=Path(args.signature or here / "SHASUMS256.txt.sig"),
+                keyring=Path(args.keyring or here / "release-keys.kbx"),
+                root=root,
+                apply=args.apply,
+            ))
+        elif args.cmd == "rollback":
+            _print(runtime.rollback(args.major, root=root, apply=args.apply))
+        elif args.cmd == "remove":
+            _print(runtime.remove(args.version, root=root, apply=args.apply))
+        else:
+            print("\n".join(runtime.status(root)))
+    except (runtime.RuntimeError_, OSError) as exc:
+        print(f"hata: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

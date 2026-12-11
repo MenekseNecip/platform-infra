@@ -33,6 +33,7 @@ run find "$STAGE" -name '__pycache__' -prune -exec rm -rf {} +
 [[ -d "$DEST" ]] && run rm -rf "$DEST.old" && run mv "$DEST" "$DEST.old"
 run mv "$STAGE" "$DEST"
 run ln -sfn "$DEST/bin/platform-site" "$LINK"
+run ln -sfn "$DEST/bin/platform-node" /usr/local/sbin/platform-node
 run install -d -m 0755 -o root -g root /etc/platform /etc/platform/sites
 run install -d -m 0711 -o root -g root /etc/platform/secrets
 echo "Sonraki adım: sudo platform-site --platform <envanter>/platform.conf --site <envanter>/sites/<alan>.conf add <alan>"

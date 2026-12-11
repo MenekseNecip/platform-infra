@@ -37,9 +37,10 @@ ve ileride herhangi bir VPS'te, birbirinden bağımsız alan adlarını mevcut *
 
 ```
 bin/platform-site            tek komut (Python 3.12, yalnız standart kütüphane)
+bin/platform-node            Node çalışma ortamı kurulumu: resmi ikili, imza + sha256, /opt/node-<ana>, geri alma (PLAT-16)
 lib/platform_infra/          config (tanım okuma/doğrulama), render (şablon), release (sürüm
                              çekirdeği), fetch (GitHub Release), provision (sunucuda aç/kapa),
-                             service (Node servisi: yeniden başlatma, durum, sağlık)
+                             service (Node servisi: yeniden başlatma, durum, sağlık), runtime (platform-node)
 templates/nginx/             statik ve Node site şablonları, ortak parçalar (acme, tls, static), boş VPS için varsayılan blok
 templates/systemd/           site başına çekme (timer), gelen kutusu (path) ve Node uygulama birimleri
 templates/polkit/            Node sitesi: site kullanıcısının yalnız kendi birimini yeniden başlatma izni

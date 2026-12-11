@@ -103,6 +103,43 @@ arşiv + sha256 ─→ doğrula ─→ releases/<id> ─→ current (atomik) ─
 - Aynı içerik yeniden yayınlanırsa dizin yeniden kullanılır. Düzeltilmiş paketle tekrar denemek güvenlidir.
 - Sınır: tek süreç vardır, bu yüzden geçişte birkaç saniyelik yeniden başlama boşluğu olur (Nginx bu sırada 502 verir). Kesintisiz geçiş (iki port, mavi/yeşil) gerekirse ayrı görevdir.
 
+## Node çalışma ortamı (PLAT-16): `platform-node`
+
+Node sitelerinin `NODE_BIN`'i `/opt/node-<ana sürüm>/bin/node`'dur. Bu ikili, nodejs.org'un resmi
+dağıtımından `platform-node` ile kurulur. Sunucuda derleme yapılmaz; PATH'e, `/usr/bin`'e ve servislere
+dokunulmaz.
+
+```
+/opt/node/v26.15.0/            resmi dağıtım (root:root, başkaları yazamaz)
+/opt/node-26 -> node/v26.15.0  kullanılan sürüm; değişimi atomik
+/opt/node/.state-26.json       geçiş geçmişi
+```
+
+**Hazırlık (root gerekmez):**
+- Arşivi, `SHASUMS256.txt` ve `SHASUMS256.txt.sig` dosyalarını `https://nodejs.org/dist/vX.Y.Z/` adresinden indir.
+- Yayın anahtarlarını `https://github.com/nodejs/release-keys` deposundan (`gpg-only-active-keys/pubring.kbx`) `release-keys.kbx` adıyla arşivin yanına koy.
+
+**Kurulum:** `platform-node` iki doğrulama yapar:
+- `SHASUMS256.txt` imzasını `gpgv` ile yayın anahtarlarına karşı denetler.
+- Arşivin sha256 değerini bu dosyayla karşılaştırır.
+
+Ardından eksik sistem kitaplıklarını (`ldd`) ve açılan ikilinin `--version` çıktısını denetler, sonra bağlantıyı çevirir.
+
+Ubuntu 24.04'te resmi Node 26 ikilisi `libatomic.so.1` ister. Bu kitaplık `libatomic1` paketindedir (Ubuntu `main`, 49 KB, servisi yok).
+
+```sh
+sudo NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends libatomic1   # yalnız bir kez
+platform-node install /yol/node-v26.15.0-linux-x64.tar.xz                          # plan
+sudo platform-node install /yol/node-v26.15.0-linux-x64.tar.xz --apply
+platform-node status
+sudo platform-node rollback --major 26 --apply      # önceki sürüme; ilk kurulumdaysa bağlantı kaldırılır
+sudo platform-node remove v26.15.0 --apply          # kullanılmayan sürümü sil
+```
+
+**Sürüm uyumu:**
+- CI (`actions/setup-node`, `node-version: '26'`) her çalışmada en son 26.x'i kullanır.
+- Sunucudaki sürüm, güvenlik sürümlerinde aynı komutla güncellenir. Eski sürüm geri dönüş için yerinde kalır.
+
 ## Komutlar
 
 ```sh
